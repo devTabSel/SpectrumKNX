@@ -78,7 +78,6 @@ export type CtrlSendRequest = {
 interface Props {
   /** Group addresses from the loaded project (with optional DPT main/sub). */
   targets: FilterOption[];
-  onClose: () => void;
   /** Newest telegram from the live feed; keeps each row's last value current (#439). */
   latestTelegram?: Telegram | null;
   /** Project DPT catalog (`label` is "5.001 - Percent") so hints can name types the project uses. */
@@ -91,6 +90,8 @@ interface Props {
   ctrlSendRequest?: CtrlSendRequest | null;
   /** Called after a ctrlSendRequest has been applied. */
   onCtrlSendHandled?: () => void;
+  /** Fill the workspace tabpanel (no docked height chrome). */
+  embedded?: boolean;
 }
 
 interface Row {
@@ -685,10 +686,11 @@ function isPendingJobId(id: string | undefined): boolean {
  * Rows persist to localStorage so toggling the panel keeps its state (#254).
  */
 export function WriteToBusPanel({
-  targets, latestTelegram, dptCatalog = [], onClose, onGotoTelegram,
+  targets, latestTelegram, dptCatalog = [], onGotoTelegram,
   onTopRowHintChange,
   ctrlSendRequest = null,
   onCtrlSendHandled,
+  embedded = false,
 }: Props) {
   const [rows, setRows] = useState<Row[]>(() => loadStoredRows() ?? [newRow()]);
   const [recentGas, setRecentGas] = useState<string[]>(loadRecentGas);
@@ -943,19 +945,14 @@ export function WriteToBusPanel({
         ? Math.max(1, (addrCells[1] as HTMLElement).offsetTop - first.offsetTop)
         : Math.max(1, ...firstRowPanes.map(c => c.offsetHeight));
       const rowsH = Math.max(oneRowH, grid.scrollHeight);
-      // Header wrapper includes the gap under the header row (absent with one send row).
+      // Header wrapper includes title + actions and the gap under the header row.
       const headerWrap = headerGrid?.parentElement as HTMLElement | null;
       const headerBlockH = headerWrap?.offsetHeight ?? headerGrid?.offsetHeight ?? 0;
       const hCs = getComputedStyle(hScroll);
       const padTop = parseFloat(hCs.paddingTop) || 0;
-      // Title band is in flow. offsetHeight is the highlight only; the gap under
-      // it is margin-bottom and must be counted separately.
-      const titleHeader = host.querySelector('.wtb-panel-header') as HTMLElement | null;
-      const titleMargin = titleHeader ? (parseFloat(getComputedStyle(titleHeader).marginBottom) || 0) : 0;
-      const titleBlockH = (titleHeader?.offsetHeight ?? 0) + titleMargin;
       // Gap below the V-scrollport (not inside it) + mid H-scrollbar gutter + resize handle.
       const belowRowsGap = parseFloat(getComputedStyle(scroll).marginBottom) || 0;
-      const chrome = padTop + titleBlockH + headerBlockH + belowRowsGap + SCROLLBAR_GUTTER_PX + HEIGHT_HANDLE_PX;
+      const chrome = padTop + headerBlockH + belowRowsGap + SCROLLBAR_GUTTER_PX + HEIGHT_HANDLE_PX;
       // The host border sits inside the border-box, under the resize handle.
       // The first row still clears without that pixel, so the drag floor is one shorter.
       const min = Math.ceil(chrome + oneRowH) - 1;
@@ -1485,36 +1482,25 @@ export function WriteToBusPanel({
   return (
     <div
       ref={hostRef}
-      className="wtb-panel-host"
+      className={`wtb-panel-host${embedded ? ' wtb-embedded' : ''}`}
       style={{
         position: 'relative',
-        flexShrink: 0,
+        flexShrink: embedded ? 1 : 0,
+        flex: embedded ? 1 : undefined,
+        minHeight: embedded ? 0 : undefined,
         width: '100%',
         maxWidth: '100%',
         boxSizing: 'border-box',
         display: 'flex',
         flexDirection: 'column',
-        height: appliedPanelHeight != null ? `${appliedPanelHeight}px` : undefined,
-        background: 'var(--bg-subtle)',
-        borderBottom: '1px solid var(--border-color)',
+        height: embedded
+          ? '100%'
+          : appliedPanelHeight != null ? `${appliedPanelHeight}px` : undefined,
+        /* Match monitor header / workspace tabpanel (opaque panel over bg-dark). */
+        background: 'linear-gradient(var(--bg-panel), var(--bg-panel)), var(--bg-dark)',
+        borderBottom: embedded ? undefined : '1px solid var(--border-color)',
       }}
     >
-      {/* Title band (highlight only). Gap under it is margin, not part of the fill. */}
-      <div className="wtb-panel-header">
-        <div className="wtb-panel-title">
-          <Send size={16} style={{ color: 'var(--accent-primary)', flexShrink: 0 }} aria-hidden />
-          Write to bus
-        </div>
-        <button
-          type="button"
-          className="wtb-close-button"
-          onClick={onClose}
-          title="Close send panel"
-          aria-label="Close send panel"
-        >
-          <X size={16} />
-        </button>
-      </div>
       {/* H-scroll wraps header + rows so columns stay aligned; only rows V-scroll.
           No right padding — the V-scrollbar sits on the panel's right edge. */}
       <div
@@ -1527,7 +1513,7 @@ export function WriteToBusPanel({
           flexDirection: 'column',
           overflowX: 'hidden',
           overflowY: 'hidden',
-          padding: '0 0 0 0.85rem',
+          padding: '0.45rem 0 0 0.85rem',
           boxSizing: 'border-box',
           // Mid-pane horizontal offset (name … read).
           ['--wtb-mid-x' as string]: `-${midScrollLeftApplied}px`,
@@ -1544,7 +1530,6 @@ export function WriteToBusPanel({
             width: '100%',
           }}
         >
-        {rows.length > 1 && (
         <div
           style={{
             display: 'flex',
@@ -1568,10 +1553,16 @@ export function WriteToBusPanel({
               whiteSpace: 'nowrap',
             }}
           >
-            <div aria-hidden style={{ minWidth: 0 }} />
-            <div aria-hidden style={{ minWidth: 0 }} />
+            <div
+              className="wtb-panel-title"
+              style={{ gridColumn: '1 / 3', minWidth: 0 }}
+            >
+              <Send size={16} style={{ color: 'var(--accent-primary)', flexShrink: 0 }} aria-hidden />
+              Write to bus
+            </div>
             <div
               style={{
+                gridColumn: 3,
                 display: 'grid',
                 gridTemplateColumns: rightTemplateColumns,
                 columnGap: WTB_COL_GAP,
@@ -1640,7 +1631,6 @@ export function WriteToBusPanel({
           <span aria-hidden style={{ flexShrink: 0, width: '0.85rem' }} />
           <span aria-hidden style={{ flexShrink: 0, width: SCROLLBAR_GUTTER_PX }} />
         </div>
-        )}
         <div
           ref={scrollRef}
           className="wtb-scrollport"
@@ -1714,6 +1704,15 @@ export function WriteToBusPanel({
           const everyPlaceholder = 'every';
           const gridRow = rowIndex + 1;
           const rowFlashing = flashRowId === row.id;
+          // Keep the first send row pinned while the rest of the grid scrolls.
+          const stickyFirst: CSSProperties | undefined = rowIndex === 0
+            ? {
+                position: 'sticky',
+                top: 0,
+                zIndex: 5,
+                background: 'linear-gradient(var(--bg-panel), var(--bg-panel)), var(--bg-dark)',
+              }
+            : undefined;
           return (
             <Fragment key={row.id}>
               <div
@@ -1726,15 +1725,16 @@ export function WriteToBusPanel({
                   gridColumn: '1 / -1',
                   gridRow,
                   pointerEvents: 'none',
-                  position: 'relative',
-                  zIndex: 4,
+                  position: stickyFirst ? 'sticky' : 'relative',
+                  top: stickyFirst ? 0 : undefined,
+                  zIndex: stickyFirst ? 6 : 4,
                   alignSelf: 'stretch',
                 }}
               />
               <div
                 data-wtb-col="0"
                 data-wtb-row-id={row.id}
-                style={{ gridColumn: 1, gridRow, width: '100%', minWidth: 0 }}
+                style={{ gridColumn: 1, gridRow, width: '100%', minWidth: 0, ...stickyFirst }}
               >
                 <GaCombobox
                   value={row.address}
@@ -1751,7 +1751,7 @@ export function WriteToBusPanel({
                 ref={rowIndex === 0 ? midClipRef : undefined}
                 className="wtb-mid-clip"
                 data-wtb-row-id={row.id}
-                style={{ gridColumn: 2, gridRow, minWidth: 0, overflow: 'hidden' }}
+                style={{ gridColumn: 2, gridRow, minWidth: 0, overflow: 'hidden', ...stickyFirst }}
               >
                 <div
                   ref={rowIndex === 0 ? midInnerRef : undefined}
@@ -1878,6 +1878,7 @@ export function WriteToBusPanel({
                   columnGap: WTB_COL_GAP,
                   alignItems: 'center',
                   minWidth: 0,
+                  ...stickyFirst,
                 }}
               >
                 <div data-wtb-col="10" style={{ minWidth: 0 }}>
@@ -2010,18 +2011,15 @@ export function WriteToBusPanel({
         </div>
       </div>
       {/* In-flow under the H-scroll so it sits below the H-scrollbar, not over it. */}
-      <div
-        className={`wtb-height-resize-handle${heightDragging ? ' dragging' : ''}`}
-        onMouseDown={onHeightResizeStart}
-        onDoubleClick={onHeightResizeReset}
-        title="Drag to resize · double-click to reset"
-      />
+      {!embedded && (
+        <div
+          className={`wtb-height-resize-handle${heightDragging ? ' dragging' : ''}`}
+          onMouseDown={onHeightResizeStart}
+          onDoubleClick={onHeightResizeReset}
+          title="Drag to resize · double-click to reset"
+        />
+      )}
       <style>{`
-        .wtb-panel-host {
-          /* Highlight height. The gap under it is margin on the header, outside the fill. */
-          --wtb-header-h: calc(1.05rem + 16px);
-          --wtb-header-gap: 0.45rem;
-        }
         .wtb-h-scroll::-webkit-scrollbar,
         .wtb-scrollport::-webkit-scrollbar,
         .wtb-mid-h-scroll::-webkit-scrollbar {
@@ -2029,51 +2027,22 @@ export function WriteToBusPanel({
           height: ${SCROLLBAR_GUTTER_PX}px;
         }
         .wtb-mid-clip {
-          background: var(--bg-subtle);
+          background: transparent;
         }
         .wtb-mid-inner {
           transform: translateX(var(--wtb-mid-x, 0px));
         }
-        .wtb-panel-header {
-          position: relative;
-          flex-shrink: 0;
-          height: var(--wtb-header-h);
-          margin-bottom: var(--wtb-header-gap);
-          background: color-mix(in srgb, var(--bg-tag) 55%, transparent);
-          border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 70%, transparent);
-          z-index: 5;
-        }
         .wtb-panel-title {
-          position: absolute;
-          top: 0.2rem;
-          left: 0.25rem;
-          z-index: 1;
           display: flex;
           align-items: center;
           gap: 0.45rem;
-          padding: 0.2rem;
           font-size: 0.82rem;
           font-weight: 600;
           color: var(--text-main);
           pointer-events: none;
-        }
-        .wtb-close-button {
-          position: absolute;
-          top: 0.2rem;
-          right: 0.25rem;
-          z-index: 6;
-          display: flex;
-          padding: 0.2rem;
-          cursor: pointer;
-          color: var(--text-dim);
-          background: transparent;
-          border: 1px solid var(--border-color);
-          border-radius: 6px;
-          transition: color 0.15s, background 0.15s;
-        }
-        .wtb-close-button:hover {
-          color: var(--text-main);
-          background: var(--bg-hover);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
         }
         .wtb-height-resize-handle {
           flex-shrink: 0;
@@ -2089,6 +2058,7 @@ export function WriteToBusPanel({
           right: 0;
           bottom: 0;
           height: 2px;
+          pointer-events: none;
           background: var(--accent-primary);
           opacity: 0;
           transition: opacity 0.15s;
