@@ -1,6 +1,12 @@
 import { describe, expect, test } from 'vitest';
 import { makeTelegram } from '../test/telegramFactory';
-import { columnCellLineTexts, columnFirstLine, type ColumnFirstLineContext } from './columnFirstLine';
+import {
+  columnCellLineTexts,
+  columnCellLineUnion,
+  columnCellLineUnionIndex,
+  columnFirstLine,
+  type ColumnFirstLineContext,
+} from './columnFirstLine';
 import { formatDateTimeFacet } from './timeFormat';
 import { readOutcomeLabelSuffix } from './groupValueEvents';
 
@@ -49,5 +55,18 @@ describe('columnFirstLine', () => {
     expect(columnCellLineTexts(row, 'source', ctx)).toEqual(['1.1.1', 'Lamp']);
     expect(columnCellLineTexts(row, 'delta', ctx)).toEqual(['- 00:01.000', '+ 00:02.000']);
     expect(columnCellLineTexts(row, 'type', ctx)).toEqual(['Write', 'Outgoing']);
+  });
+
+  test('columnCellLineUnion drops blanks and dedupes', () => {
+    const row = makeTelegram({ source_address: '1.1.1', source_name: '' });
+    expect(columnCellLineUnion(row, 'source', ctx)).toEqual(['1.1.1']);
+    expect(columnCellLineUnion(row, 'source', {
+      ...ctx,
+      showSourceName: true,
+    }, undefined)).toEqual(['1.1.1']);
+    const named = makeTelegram({ source_address: '1.1.1', source_name: 'Lamp' });
+    expect(columnCellLineUnion(named, 'source', ctx)).toEqual(['1.1.1', 'Lamp']);
+    expect(columnCellLineUnionIndex(['1.1.1', 'Lamp'], 'Lamp')).toBe(1);
+    expect(columnCellLineUnionIndex(['1.1.1', 'Lamp'], '  ')).toBe(0);
   });
 });

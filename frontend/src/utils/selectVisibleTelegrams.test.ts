@@ -109,6 +109,35 @@ describe('dropOrphanStructuralContextRows', () => {
   });
 });
 
+describe('band source ignores Quick Filter', () => {
+  it('keeps telegrams that an active Quick Filter would hide', () => {
+    const keep = makeTelegram({
+      timestamp: '2024-01-01T10:00:01.000Z',
+      source_address: '1.1.1',
+      raw_hex: '0xkeep',
+    });
+    const hide = makeTelegram({
+      timestamp: '2024-01-01T10:00:02.000Z',
+      source_address: '9.9.9',
+      raw_hex: '0xhide',
+    });
+    const body = selectVisibleTelegrams([keep, hide], {
+      ...baseOpts,
+      quickFilterOpen: true,
+      quickFilterEnabled: true,
+      quickPatterns: { source: { top: '1.1.1', bottom: '' } },
+    });
+    expect(body.items.map(t => t.raw_hex)).toEqual(['0xkeep']);
+    const band = selectVisibleTelegrams([keep, hide], {
+      ...baseOpts,
+      quickFilterOpen: false,
+      quickFilterEnabled: false,
+      quickPatterns: {},
+    });
+    expect(band.items.map(t => t.raw_hex)).toEqual(['0xkeep', '0xhide']);
+  });
+});
+
 describe('selectVisibleTelegrams', () => {
   it('returns every row when the filter master is off', () => {
     const sorted = [

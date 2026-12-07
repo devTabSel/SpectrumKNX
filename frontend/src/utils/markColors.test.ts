@@ -13,13 +13,52 @@ import {
   MARK_COLOR_PALETTE,
   markColorFromIndex,
   nextMarkColorIndex,
+  groupPaletteColorIndexForPath,
+  rememberGroupPaletteColorIndex,
   rememberPaletteColorIndex,
   resetLastPaletteColorIndex,
+  resolveNewGroupPaletteColorIndex,
   setMarkColorIndex,
 } from './markColors';
 
 beforeEach(() => {
   resetLastPaletteColorIndex();
+});
+
+test('groupPaletteColorIndexForPath is path-stable and independent of last group colour', () => {
+  rememberGroupPaletteColorIndex(5);
+  const a = groupPaletteColorIndexForPath('@target/1.1.1');
+  const b = groupPaletteColorIndexForPath('@target/2.2.2');
+  expect(a).toBeGreaterThanOrEqual(0);
+  expect(a).toBeLessThan(MARK_COLOR_PALETTE.length);
+  expect(b).toBeGreaterThanOrEqual(0);
+  expect(b).toBeLessThan(MARK_COLOR_PALETTE.length);
+  rememberGroupPaletteColorIndex(0);
+  expect(groupPaletteColorIndexForPath('@target/1.1.1')).toBe(a);
+  expect(groupPaletteColorIndexForPath('@target/2.2.2')).toBe(b);
+  expect(a).not.toBe(b);
+  expect(groupPaletteColorIndexForPath('@target/1.1.1', 2)).toBe(2);
+});
+
+test('resolveNewGroupPaletteColorIndex prefers PA/GA, then row mark, then last group', () => {
+  rememberGroupPaletteColorIndex(3);
+  expect(resolveNewGroupPaletteColorIndex({
+    colId: 'source',
+    addressColorHex: MARK_COLOR_PALETTE[1],
+    rowMarkIndex: 2,
+  })).toBe(1);
+  expect(resolveNewGroupPaletteColorIndex({
+    colId: 'target',
+    addressColorHex: MARK_COLOR_PALETTE[5],
+  })).toBe(5);
+  expect(resolveNewGroupPaletteColorIndex({
+    colId: 'type',
+    addressColorHex: MARK_COLOR_PALETTE[1],
+    rowMarkIndex: 2,
+  })).toBe(2);
+  expect(resolveNewGroupPaletteColorIndex({
+    colId: 'value',
+  })).toBe(3);
 });
 
 test('empty swatch without preference takes the first free palette index', () => {

@@ -177,3 +177,4 @@ describe('compileQuickFilters DPT cells', () => {
     expect(rows.filter(byKey).map(t => t.dpt_main)).toEqual([1]);
   });
 });
+

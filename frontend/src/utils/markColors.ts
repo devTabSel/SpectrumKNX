@@ -51,6 +51,7 @@ export type MarkColorValue = MarkColorIndex | typeof CONTEXT_MARK_COLOR | typeof
 export type MarkColorIndexMap = Record<string, MarkColorValue>;
 
 const LAST_PREF = 'lastPaletteColorIndex';
+const LAST_GROUP_PREF = 'lastGroupPaletteColorIndex';
 
 function loadLastPaletteColorIndex(): MarkColorIndex | null {
   const raw = getPref(LAST_PREF);
@@ -59,8 +60,17 @@ function loadLastPaletteColorIndex(): MarkColorIndex | null {
   return Number.isInteger(n) && n >= 0 && n < MARK_COLOR_PALETTE.length ? n : null;
 }
 
+function loadLastGroupPaletteColorIndex(): MarkColorIndex | null {
+  const raw = getPref(LAST_GROUP_PREF);
+  if (raw == null) return null;
+  const n = Number.parseInt(raw, 10);
+  return Number.isInteger(n) && n >= 0 && n < MARK_COLOR_PALETTE.length ? n : null;
+}
+
 /** App-wide: last colour any SpectrumKNX swatch assigned (row / filter / Focus). */
 let lastPaletteColorIndex: MarkColorIndex | null = loadLastPaletteColorIndex();
+/** Last colour assigned to a band group row (for new-group defaults). */
+let lastGroupPaletteColorIndex: MarkColorIndex | null = loadLastGroupPaletteColorIndex();
 
 export function isValidMarkColorIndex(index: unknown): index is MarkColorIndex {
   return typeof index === 'number'
@@ -94,6 +104,76 @@ export function rememberPaletteColorIndex(index: MarkColorIndex): void {
 export function resetLastPaletteColorIndex(): void {
   lastPaletteColorIndex = null;
   removePref(LAST_PREF);
+}
+
+/** Last colour index set on a band group swatch (or null → use palette[0]). */
+export function getLastGroupPaletteColorIndex(): MarkColorIndex | null {
+  return lastGroupPaletteColorIndex;
+}
+
+/** Remember a group-row colour so the next new group reuses it. */
+export function rememberGroupPaletteColorIndex(index: MarkColorIndex): void {
+  if (!isValidMarkColorIndex(index)) return;
+  if (lastGroupPaletteColorIndex === index) return;
+  lastGroupPaletteColorIndex = index;
+  setPref(LAST_GROUP_PREF, String(index));
+}
+
+/** Default colour for a newly created band group. */
+export function defaultNewGroupPaletteColorIndex(): MarkColorIndex {
+  return getLastGroupPaletteColorIndex() ?? 0;
+}
+
+/**
+ * Stable palette index for a group path id when no colour is stored yet.
+ * Each path gets its own default so sibling/body group rows do not all share
+ * the last cycled colour (and cycling one does not recolour the rest).
+ */
+export function groupPaletteColorIndexForPath(
+  pathId: string,
+  stored?: MarkColorIndex | null,
+): MarkColorIndex {
+  if (isValidMarkColorIndex(stored)) return stored;
+  let h = 2166136261;
+  for (let i = 0; i < pathId.length; i++) {
+    h ^= pathId.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return ((h >>> 0) % MARK_COLOR_PALETTE.length) as MarkColorIndex;
+}
+
+/** Palette index for a hex from MARK_COLOR_PALETTE, or null. */
+export function paletteIndexFromHex(hex: string | null | undefined): MarkColorIndex | null {
+  if (!hex) return null;
+  const i = (MARK_COLOR_PALETTE as readonly string[]).indexOf(hex);
+  return i >= 0 ? i : null;
+}
+
+/**
+ * Colour for a newly created band group:
+ * 1. PA/GA swatch when creating from a source/target cell,
+ * 2. else the telegram row's palette mark colour,
+ * 3. else the last group colour (or palette[0]).
+ */
+export function resolveNewGroupPaletteColorIndex(input: {
+  colId: string;
+  /** PA/GA hex when `colId` is source/target. */
+  addressColorHex?: string | null;
+  /** Palette mark on the telegram that was clicked (ignores context/goto). */
+  rowMarkIndex?: MarkColorIndex | null;
+}): MarkColorIndex {
+  if (input.colId === 'source' || input.colId === 'target') {
+    const fromAddress = paletteIndexFromHex(input.addressColorHex);
+    if (fromAddress != null) return fromAddress;
+  }
+  if (isValidMarkColorIndex(input.rowMarkIndex)) return input.rowMarkIndex;
+  return defaultNewGroupPaletteColorIndex();
+}
+
+/** Advance a group colour: wrap through the palette (always has a colour). */
+export function nextGroupPaletteColorIndex(current: MarkColorIndex): MarkColorIndex {
+  const cur = isValidMarkColorIndex(current) ? current : 0;
+  return (cur + 1) % MARK_COLOR_PALETTE.length;
 }
 
 /** Resolve a stored value to a CSS colour, or undefined if unset/invalid. */

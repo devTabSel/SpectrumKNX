@@ -131,6 +131,12 @@ export const HistorySearch: React.FC<HistorySearchProps> = ({
     () => ({ ...DEFAULT_QUICK_FILTER_COLUMN_ENABLED }),
   );
   const [infoBarOpen, setInfoBarOpen] = useState(false);
+  const [groupDepth, setGroupDepth] = useState(0);
+  const [groupKey, setGroupKey] = useState<SortKey | null>(null);
+  const [groupPins, setGroupPins] = useState<string[][]>([]);
+  const [groupPinColors, setGroupPinColors] = useState<Record<string, number>>({});
+  const [groupCollapsed, setGroupCollapsed] = useState<string[]>([]);
+  const [bandCollapsed, setBandCollapsed] = useState<string[]>([]);
   const [isFilterOpen, setIsFilterOpen] = useState(false);
   const [isVisualizerOpen, setIsVisualizerOpen] = useState(false);
 
@@ -194,6 +200,12 @@ export const HistorySearch: React.FC<HistorySearchProps> = ({
       writeSortConfigPref(next);
       return next;
     });
+  };
+
+  const handleSortConfig = (config: SortConfig) => {
+    const next = config.map(l => ({ key: l.key, direction: l.direction }));
+    writeSortConfigPref(next);
+    setSortConfig(next);
   };
 
   const handleQuickFilter = (
@@ -303,7 +315,7 @@ export const HistorySearch: React.FC<HistorySearchProps> = ({
     () => markReasonsForList(markedKeys, mouseSelectedKeys),
     [markedKeys, mouseSelectedKeys],
   );
-  const deltaExpandedHistory = useMemo(() => selectVisibleTelegrams(sortedTelegrams, {
+  const historyVisibleOpts = useMemo(() => ({
     // Mirror live: pass applied sets + the real master switch (empty sets = allow-all).
     filterSets: appliedSets,
     activeFilters: appliedFilters,
@@ -317,11 +329,32 @@ export const HistorySearch: React.FC<HistorySearchProps> = ({
     contextForAllMatches,
     markReasons,
   }), [
-    sortedTelegrams, appliedSets, appliedFilters, filtersEnabled, flaggedBeforeKeys, flaggedAfterKeys,
+    appliedSets, appliedFilters, filtersEnabled, flaggedBeforeKeys, flaggedAfterKeys,
     contextForAllMatches, quickFilterOpen, quickFilterEnabled, quickPatterns, quickColumnEnabled,
     markReasons,
   ]);
+  const deltaExpandedHistory = useMemo(
+    () => selectVisibleTelegrams(sortedTelegrams, historyVisibleOpts),
+    [sortedTelegrams, historyVisibleOpts],
+  );
   const filteredSortedTelegrams = deltaExpandedHistory.items;
+  /** QF-free source for shared-band groups (SP filters + marks still apply). */
+  const bandHistoryTelegrams = useMemo(
+    () => selectVisibleTelegrams(sortedTelegrams, {
+      filterSets: historyVisibleOpts.filterSets,
+      activeFilters: historyVisibleOpts.activeFilters,
+      filtersEnabled: historyVisibleOpts.filtersEnabled,
+      quickFilterOpen: false,
+      quickFilterEnabled: false,
+      quickPatterns: {},
+      quickColumnEnabled: historyVisibleOpts.quickColumnEnabled,
+      flaggedBeforeKeys: historyVisibleOpts.flaggedBeforeKeys,
+      flaggedAfterKeys: historyVisibleOpts.flaggedAfterKeys,
+      contextForAllMatches: historyVisibleOpts.contextForAllMatches,
+      markReasons: historyVisibleOpts.markReasons,
+    }).items,
+    [sortedTelegrams, historyVisibleOpts],
+  );
   // Keys of rows shown only as unfiltered context around a match/flag (#343).
   const contextTelegramKeys = deltaExpandedHistory.contextKeys;
 
@@ -641,12 +674,26 @@ export const HistorySearch: React.FC<HistorySearchProps> = ({
                   </span>
                 )}
                 telegrams={filteredSortedTelegrams}
+                bandTelegrams={bandHistoryTelegrams}
                 readPhaseTelegrams={sortedTelegrams}
                 visibleColumns={visibleColumns}
                 onToggleColumn={onToggleColumn}
                 columnPrefNamespace={columnPrefNamespace}
                 sortConfig={sortConfig}
                 onSort={handleSort}
+                onSortConfig={handleSortConfig}
+                groupDepth={groupDepth}
+                onGroupDepthChange={setGroupDepth}
+                groupKey={groupKey}
+                onGroupKeyChange={setGroupKey}
+                groupPins={groupPins}
+                onGroupPinsChange={setGroupPins}
+                groupPinColors={groupPinColors}
+                onGroupPinColorsChange={setGroupPinColors}
+                groupCollapsed={groupCollapsed}
+                onGroupCollapsedChange={setGroupCollapsed}
+                bandCollapsed={bandCollapsed}
+                onBandCollapsedChange={setBandCollapsed}
                 activeFilters={listFilters}
                 filterIconFilters={historyIconFilters}
                 onQuickFilter={handleQuickFilter}

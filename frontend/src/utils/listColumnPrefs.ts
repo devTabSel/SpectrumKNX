@@ -24,11 +24,13 @@ export type ListPrefLeaf =
   | 'repeatBlank'
   | 'fixColumn'
   | 'columnSeparators'
-  | 'contentPadding';
+  | 'contentPadding'
+  | 'groupLeafLimit'
+  | 'groupExpandMode';
 
 const LEAVES: readonly ListPrefLeaf[] = [
   'visibleColumns', 'columnOrder', 'columnWidths', 'columnLineOrder', 'repeatBlank', 'fixColumn',
-  'columnSeparators', 'contentPadding',
+  'columnSeparators', 'contentPadding', 'groupLeafLimit', 'groupExpandMode',
 ];
 
 /** Legacy global pref names, per leaf. `fixColumn` has no legacy global. */
@@ -84,6 +86,8 @@ export function readListColumnConfig(viewId: string, defaultOrder: readonly stri
 
   const sepRaw = parseJson(getPref(listPrefKey(viewId, 'columnSeparators')));
   const padRaw = parseJson(getPref(listPrefKey(viewId, 'contentPadding')));
+  const leafRaw = parseJson(getPref(listPrefKey(viewId, 'groupLeafLimit')));
+  const expandRaw = parseJson(getPref(listPrefKey(viewId, 'groupExpandMode')));
 
   return {
     visible,
@@ -94,6 +98,12 @@ export function readListColumnConfig(viewId: string, defaultOrder: readonly stri
     fixColumn,
     columnSeparators: typeof sepRaw === 'boolean' ? sepRaw : true,
     contentPadding: typeof padRaw === 'boolean' ? padRaw : true,
+    groupLeafLimit: typeof leafRaw === 'number' && Number.isFinite(leafRaw) && leafRaw > 0
+      ? Math.floor(leafRaw)
+      : 5,
+    groupExpandMode: expandRaw === 'mixOnly' || expandRaw === 'subgroupsOnly' || expandRaw === 'mixAndSubgroups'
+      ? expandRaw
+      : 'mixAndSubgroups',
   };
 }
 
@@ -106,6 +116,8 @@ export function writeListColumnConfig(viewId: string, config: ListColumnConfig):
   setPref(listPrefKey(viewId, 'fixColumn'), JSON.stringify(config.fixColumn ?? null));
   setPref(listPrefKey(viewId, 'columnSeparators'), JSON.stringify(config.columnSeparators !== false));
   setPref(listPrefKey(viewId, 'contentPadding'), JSON.stringify(config.contentPadding !== false));
+  setPref(listPrefKey(viewId, 'groupLeafLimit'), JSON.stringify(config.groupLeafLimit ?? 5));
+  setPref(listPrefKey(viewId, 'groupExpandMode'), JSON.stringify(config.groupExpandMode ?? 'mixAndSubgroups'));
 }
 
 /** Copies every stored column pref of `fromId` to `toId` (a new list starts like the fixed one). */

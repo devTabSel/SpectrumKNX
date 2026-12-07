@@ -334,3 +334,4 @@ export function activeQuickFilter(
     id !== 'delta' && colEnabled(enabledColumns, id) && (cell?.top || cell?.bottom));
   return hasPattern ? compileQuickFilters(patterns, enabledColumns, opts) : null;
 }
+

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
-  readSortConfigPref, writeSortConfigPref, toggleSortLevel, sortTelegrams, effectiveSortLevels,
+  readSortConfigPref, writeSortConfigPref, toggleSortLevel, promoteGroupKeyPrimary,
+  sortTelegrams, effectiveSortLevels,
   type SortConfig,
 } from './sortConfig';
 import type { Telegram } from '../hooks/useWebSocket';
@@ -29,10 +30,65 @@ function telegram(overrides: Partial<Telegram>): Telegram {
   } as Telegram;
 }
 
+describe('promoteGroupKeyPrimary', () => {
+  it('moves the key to primary and keeps other levels', () => {
+    const config: SortConfig = [
+      { key: 'timestamp', direction: 'desc' },
+      { key: 'target_address', direction: 'asc' },
+    ];
+    expect(promoteGroupKeyPrimary(config, 'source_address')).toEqual([
+      { key: 'source_address', direction: 'desc' },
+      { key: 'timestamp', direction: 'desc' },
+      { key: 'target_address', direction: 'asc' },
+    ]);
+  });
+
+  it('keeps an existing key’s direction when promoting', () => {
+    const config: SortConfig = [
+      { key: 'timestamp', direction: 'asc' },
+      { key: 'source_address', direction: 'asc' },
+    ];
+    expect(promoteGroupKeyPrimary(config, 'source_address')).toEqual([
+      { key: 'source_address', direction: 'asc' },
+      { key: 'timestamp', direction: 'asc' },
+    ]);
+  });
+
+  it('replaces the previous group key instead of stacking it as a secondary', () => {
+    const config: SortConfig = [
+      { key: 'target_address', direction: 'asc' },
+      { key: 'timestamp', direction: 'desc' },
+    ];
+    expect(promoteGroupKeyPrimary(config, 'source_address', 'target_address')).toEqual([
+      { key: 'source_address', direction: 'desc' },
+      { key: 'timestamp', direction: 'desc' },
+    ]);
+  });
+});
+
 describe('toggleSortLevel', () => {
   it('plain click replaces the whole config with a single desc level', () => {
     const config: SortConfig = [{ key: 'source_address', direction: 'asc' }];
     expect(toggleSortLevel(config, 'target_address', false)).toEqual([{ key: 'target_address', direction: 'desc' }]);
+  });
+
+  it('locked primary stays put while secondary levels change', () => {
+    const config: SortConfig = [
+      { key: 'source_address', direction: 'asc' },
+      { key: 'timestamp', direction: 'desc' },
+    ];
+    expect(toggleSortLevel(config, 'timestamp', false, 'source_address')).toEqual([
+      { key: 'source_address', direction: 'asc' },
+      { key: 'timestamp', direction: 'asc' },
+    ]);
+    expect(toggleSortLevel(config, 'target_address', false, 'source_address')).toEqual([
+      { key: 'source_address', direction: 'asc' },
+      { key: 'target_address', direction: 'desc' },
+    ]);
+    expect(toggleSortLevel(config, 'source_address', false, 'source_address')).toEqual([
+      { key: 'source_address', direction: 'desc' },
+      { key: 'timestamp', direction: 'desc' },
+    ]);
   });
 
   it('plain click on the sole existing level toggles its direction', () => {

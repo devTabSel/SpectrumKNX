@@ -27,9 +27,10 @@ export function pauseModeOnListArrival(mode: PauseMode, listFollow: boolean): Pa
  * - Playing → Pause latches as manual
  * - While already paused (Pause icon): toggle auto ↔ manual (stay frozen)
  * Resume to playing is the newer pill while auto-paused, a Ctrl-click on that
- * pill while manually paused, an auto edge-flush, or follow-while-auto — not
- * this click. A plain newer-pill click leaves manual pause latched and shows
- * the backlog.
+ * pill while manually paused, Alt on the status-pill Play/Pause (mix + follow),
+ * an auto edge-flush, or follow-while-auto — not a plain click here. Ctrl on
+ * the status-pill mixes the pause buffer and jumps to now without follow. A
+ * plain newer-pill click leaves manual pause latched and shows the backlog.
  */
 export function pauseModeForToggle(mode: PauseMode): PauseMode {
   if (mode === 'playing') return 'manual';

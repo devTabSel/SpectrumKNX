@@ -53,6 +53,26 @@ export function writeSortConfigPref(config: SortConfig): void {
 }
 
 /**
+ * Promote a groupable key to immutable primary while keeping other explicit
+ * levels (used when entering / switching body grouping).
+ *
+ * `replaceKey` — when switching the active group column, drop the previous
+ * group key instead of leaving it as an extra secondary level.
+ */
+export function promoteGroupKeyPrimary(
+  config: SortConfig,
+  key: SortKey,
+  replaceKey?: SortKey | null,
+): SortConfig {
+  const existing = config.find(l => l.key === key);
+  const direction = existing?.direction ?? 'desc';
+  const rest = config
+    .filter(l => l.key !== key && l.key !== replaceKey)
+    .map(l => ({ key: l.key, direction: l.direction }));
+  return [{ key, direction }, ...rest];
+}
+
+/**
  * Applies a column-header click to the sort config (#311).
  * - Plain click: replace with a single-level sort by `key`, toggling
  *   direction if it was already the sole level (existing single-sort UX).
@@ -60,8 +80,56 @@ export function writeSortConfigPref(config: SortConfig): void {
  *   (see `sortTelegrams`), so a plain additive click just builds up further
  *   explicit levels. Toggles `key`'s direction in place if it's already an
  *   explicit level, otherwise appends it as a new deepest level.
+ * - `lockedPrimaryKey` (group mode): that key stays primary. Plain click on it
+ *   only toggles direction; plain click on another key replaces secondary
+ *   levels only; additive toggles/appends among secondaries.
  */
-export function toggleSortLevel(config: SortConfig, key: SortKey, additive: boolean): SortConfig {
+export function toggleSortLevel(
+  config: SortConfig,
+  key: SortKey,
+  additive: boolean,
+  lockedPrimaryKey?: SortKey | null,
+): SortConfig {
+  if (lockedPrimaryKey) {
+    const primary = config.find(l => l.key === lockedPrimaryKey)
+      ?? { key: lockedPrimaryKey, direction: 'desc' as const };
+    const rest = config
+      .filter(l => l.key !== lockedPrimaryKey)
+      .map(l => ({ key: l.key, direction: l.direction }));
+    if (key === lockedPrimaryKey) {
+      return [
+        { key: lockedPrimaryKey, direction: primary.direction === 'desc' ? 'asc' : 'desc' },
+        ...rest,
+      ];
+    }
+    if (!additive) {
+      if (rest.length === 1 && rest[0]!.key === key) {
+        return [
+          { key: primary.key, direction: primary.direction },
+          { key, direction: rest[0]!.direction === 'desc' ? 'asc' : 'desc' },
+        ];
+      }
+      return [
+        { key: primary.key, direction: primary.direction },
+        { key, direction: 'desc' },
+      ];
+    }
+    const idx = rest.findIndex(l => l.key === key);
+    if (idx >= 0) {
+      const nextRest = [...rest];
+      nextRest[idx] = {
+        key,
+        direction: nextRest[idx]!.direction === 'desc' ? 'asc' : 'desc',
+      };
+      return [{ key: primary.key, direction: primary.direction }, ...nextRest];
+    }
+    return [
+      { key: primary.key, direction: primary.direction },
+      ...rest,
+      { key, direction: 'desc' },
+    ];
+  }
+
   const idx = config.findIndex(l => l.key === key);
   if (!additive) {
     if (config.length === 1 && config[0].key === key) {

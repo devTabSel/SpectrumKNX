@@ -98,6 +98,14 @@ vi.mock('./hooks/useTelegramCache', () => {
           setPausedCount(remaining);
           return remaining;
         },
+        flushPauseBacklog: () => {
+          if (!pausedRef.current) return;
+          const batch = backlogRef.current;
+          if (batch.length === 0) return;
+          backlogRef.current = [];
+          setPausedCount(0);
+          setTelegrams(prev => [...batch, ...prev]);
+        },
         loadRange: async () => {},
         isLoading: false,
         loadError: null,
@@ -225,6 +233,36 @@ test('ctrl-click on the newer pill leaves manual pause and flushes the backlog',
   fireEvent.click(screen.getByRole('button', { name: '1 newer telegram' }), { ctrlKey: true });
   expect(screen.getByRole('button', { name: 'Playing' })).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: '1 newer telegram' })).not.toBeInTheDocument();
+});
+
+test('ctrl-click on the status-pill pause button mixes the buffer and stays paused', async () => {
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Playing' }));
+  await act(async () => {
+    cacheCtl.addLive!(makeTelegram({
+      timestamp: new Date().toISOString(),
+      raw_hex: '0xstatuspill',
+    }));
+  });
+  expect(screen.getByRole('button', { name: 'Paused manually' })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Paused manually' }), { ctrlKey: true });
+  expect(screen.getByRole('button', { name: 'Paused manually' })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /newer telegram/ })).not.toBeInTheDocument();
+});
+
+test('alt-click on the status-pill pause button goes full live', async () => {
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Playing' }));
+  await act(async () => {
+    cacheCtl.addLive!(makeTelegram({
+      timestamp: new Date().toISOString(),
+      raw_hex: '0xstatuspill-alt',
+    }));
+  });
+  expect(screen.getByRole('button', { name: 'Paused manually' })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Paused manually' }), { altKey: true });
+  expect(screen.getByRole('button', { name: 'Playing' })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /newer telegram/ })).not.toBeInTheDocument();
 });
 
 test('Pause icon toggles Paused manually ↔ Paused automatically', async () => {

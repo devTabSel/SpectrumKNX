@@ -39,6 +39,13 @@ interface Props {
    */
   columnAssignment?: readonly ValueDisplayMode[];
   onColumnAssignmentChange?: (next: ValueDisplayMode[]) => void;
+  /** When true, lines stay fixed — no VALUE facet cycling on click. */
+  cycleDisabled?: boolean;
+  /**
+   * When set, a slot click calls this first. Return true to consume the click
+   * (no facet cycle) — used to create a band group from the clicked line.
+   */
+  onSlotGesture?: (slotIndex: number) => boolean;
 }
 
 /** Default top/bottom formats of a VALUE column. */
@@ -62,6 +69,8 @@ export function BusValueFacetPair({
   wrapStyle,
   columnAssignment,
   onColumnAssignmentChange,
+  cycleDisabled = false,
+  onSlotGesture,
 }: Props) {
   const modes = useMemo(
     () => buildValueDisplayModes(value, dpt, { allowDecoded }),
@@ -87,8 +96,11 @@ export function BusValueFacetPair({
       : local.assignment),
     [controlled, available, columnAssignment, local.assignment],
   );
-  const canCycle = controlled ? available.length > 1 && assignment.length >= 1 : local.canCycle;
+  const canCycle = !cycleDisabled && (
+    controlled ? available.length > 1 && assignment.length >= 1 : local.canCycle
+  );
   const cycle = (slotIndex: number) => {
+    if (onSlotGesture?.(slotIndex)) return;
     if (controlled) {
       onColumnAssignmentChange?.(cycleExclusiveSlot(available, assignment, slotIndex));
     } else {

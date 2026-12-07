@@ -52,24 +52,24 @@ export function formatRate(count: number, mode: Exclude<RateMode, 'dt'>): string
   return formatRateText(rateDisplayValue(count, mode), mode);
 }
 
-/** Same clock as a row Δt, with Δ in place of the direction sign: `Δ 00:59.996`. */
+/** Same clock as a row Δt — `+` like the Δt column: `+ 00:59.996`. */
 export function formatDeltaFacet(ms: number): string {
   const abs = Math.max(0, Math.round(ms));
   const mm = String(Math.floor(abs / 60000)).padStart(2, '0');
   const ss = String(Math.floor((abs % 60000) / 1000)).padStart(2, '0');
   const frac = String(abs % 1000).padStart(3, '0');
-  return `Δ ${mm}:${ss}.${frac}`;
+  return `+ ${mm}:${ss}.${frac}`;
 }
 
 /** Past this wait, the live rate switches from the frozen gap to elapsed `mm:ss.mmm`. */
 export const LIVE_DELTA_EXACT_MS = 5_000;
 
-/** Elapsed time in whole seconds: `Δ 00:06`. */
+/** Elapsed time in whole seconds: `+ 00:06`. */
 export function formatDeltaSeconds(ms: number): string {
   const total = Math.floor(Math.max(0, ms) / 1000);
   const mm = String(Math.floor(total / 60)).padStart(2, '0');
   const ss = String(total % 60).padStart(2, '0');
-  return `Δ ${mm}:${ss}`;
+  return `+ ${mm}:${ss}`;
 }
 
 /**
@@ -95,7 +95,7 @@ export function liveDeltaWakeMs(arrivedAt: number, now: number, gapMs: number | 
   return into === 0 ? 1000 : 1000 - into;
 }
 
-/** Row Δt keeps `+`/`-`; the facet shows Δ instead. */
+/** Normalize a row Δt label to the header facet form (`+ mm:ss.mmm`). */
 export function toDeltaFacetLabel(rowLabel: string): string {
-  return rowLabel.replace(/^[+-]/, 'Δ');
+  return rowLabel.replace(/^[+-]/, '+');
 }

@@ -64,6 +64,8 @@ export function TableColumnSettings({
   onColumnSeparatorsChange,
   contentPadding = true,
   onContentPaddingChange,
+  groupExpandMode = 'mixAndSubgroups',
+  onGroupExpandModeChange,
 }: {
   visibleColumns: { [key: string]: boolean };
   onToggle: (col: string) => void;
@@ -75,10 +77,13 @@ export function TableColumnSettings({
   onColumnSeparatorsChange?: (on: boolean) => void;
   contentPadding?: boolean;
   onContentPaddingChange?: (on: boolean) => void;
+  groupExpandMode?: 'mixAndSubgroups' | 'mixOnly' | 'subgroupsOnly';
+  onGroupExpandModeChange?: (mode: 'mixAndSubgroups' | 'mixOnly' | 'subgroupsOnly') => void;
 }) {
   const freezeIds = freezeableColumns ?? [];
   const showFreeze = freezeIds.length > 0 && onFixColumnChange != null;
   const showChrome = onColumnSeparatorsChange != null || onContentPaddingChange != null;
+  const showGrouping = onGroupExpandModeChange != null;
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
@@ -91,6 +96,58 @@ export function TableColumnSettings({
           />
         ))}
       </div>
+      {showGrouping && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+          <div
+            style={{
+              fontSize: '0.7rem',
+              fontWeight: 700,
+              letterSpacing: '0.05em',
+              textTransform: 'uppercase',
+              color: 'var(--text-dim)',
+              padding: '0.15rem 0.15rem 0',
+            }}
+          >
+            Grouping
+          </div>
+          {onGroupExpandModeChange != null && (
+            <label
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.35rem',
+                padding: '0.5rem',
+                background: 'var(--bg-subtle)',
+                borderRadius: 6,
+                fontSize: '0.85rem',
+                color: 'var(--text-main)',
+              }}
+            >
+              <span>Expanded group shows</span>
+              <select
+                value={groupExpandMode}
+                onChange={e => {
+                  const v = e.target.value;
+                  if (v === 'mixAndSubgroups' || v === 'mixOnly' || v === 'subgroupsOnly') {
+                    onGroupExpandModeChange(v);
+                  }
+                }}
+                style={{
+                  padding: '0.35rem',
+                  borderRadius: 4,
+                  border: '1px solid var(--border-color)',
+                  background: 'var(--bg-panel)',
+                  color: 'var(--text-main)',
+                }}
+              >
+                <option value="mixAndSubgroups">Last seen + subgroups</option>
+                <option value="mixOnly">Last seen only</option>
+                <option value="subgroupsOnly">Subgroups only</option>
+              </select>
+            </label>
+          )}
+        </div>
+      )}
       {showChrome && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
           <div
@@ -250,6 +307,8 @@ interface ColumnSettingsDialogProps {
   onColumnSeparatorsChange?: (on: boolean) => void;
   contentPadding?: boolean;
   onContentPaddingChange?: (on: boolean) => void;
+  groupExpandMode?: 'mixAndSubgroups' | 'mixOnly' | 'subgroupsOnly';
+  onGroupExpandModeChange?: (mode: 'mixAndSubgroups' | 'mixOnly' | 'subgroupsOnly') => void;
   pos: { left: number; top: number };
   onPosChange: (pos: { left: number; top: number }) => void;
   /** Element the dialog must stay inside (the telegram table). */
@@ -271,6 +330,8 @@ export function ColumnSettingsDialog({
   onColumnSeparatorsChange,
   contentPadding,
   onContentPaddingChange,
+  groupExpandMode,
+  onGroupExpandModeChange,
   pos,
   onPosChange,
   boundsEl,
@@ -406,6 +467,8 @@ export function ColumnSettingsDialog({
           onColumnSeparatorsChange={onColumnSeparatorsChange}
           contentPadding={contentPadding}
           onContentPaddingChange={onContentPaddingChange}
+          groupExpandMode={groupExpandMode}
+          onGroupExpandModeChange={onGroupExpandModeChange}
         />
       </div>
     </div>

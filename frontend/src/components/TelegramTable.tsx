@@ -6,9 +6,9 @@ import React, {
 import { flushSync, createPortal } from 'react-dom';
 import { elementScroll, useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
 import type { Telegram } from '../hooks/useWebSocket';
-import { COLLAPSE_MS, useCollapse } from '../hooks/useCollapse';
+import { useCollapse } from '../hooks/useCollapse';
 import { useThrottledValue } from '../hooks/useThrottledValue';
-import { ChevronUp, ChevronDown, Filter, LineChart, List, X, Clock, Crosshair, Minus, Plus, Search, Settings } from 'lucide-react';
+import { ChevronUp, ChevronDown, ChevronRight, Expand, Filter, Layers, LineChart, List, X, Clock, Crosshair, Minus, Plus, Search, Settings, Shrink } from 'lucide-react';
 import { targetToggleTitle, useMonitorTargetName } from './monitorTargetContext';
 import { CategoryPowerToggle, categoryPowerStyle } from './FilterPanel';
 import { ThemedDatetimePicker } from './ThemedDatetimePicker';
@@ -36,9 +36,15 @@ import {
   applyGotoMark,
   cycleMarkColorIndex,
   getLastPaletteColorIndex,
+  getMarkColorIndex,
+  groupPaletteColorIndexForPath,
   isValidMarkColorIndex,
+  MARK_COLOR_PALETTE,
   markColorFromIndex,
+  nextGroupPaletteColorIndex,
+  rememberGroupPaletteColorIndex,
   rememberPaletteColorIndex,
+  resolveNewGroupPaletteColorIndex,
   setMarkColorIndex,
   type MarkColorIndexMap,
   type MarkColorValue,
@@ -59,7 +65,9 @@ import {
 } from '../utils/contextSideFlags';
 import { qfRecentKey } from '../utils/recentList';
 import { getPref, setPref } from '../utils/prefs';
+import { beginPaneDrag, endPaneDrag } from '../utils/paneDragLock';
 import type { SortKey, SortLevel, SortConfig } from '../utils/sortConfig';
+import { promoteGroupKeyPrimary } from '../utils/sortConfig';
 import {
   activeQuickFilter,
   quickFilterNeedsReadOutcomes,
@@ -70,7 +78,7 @@ import {
 } from '../utils/quickFilter';
 import { useTargetColors } from '../utils/targetColors';
 import { anchorKey } from '../utils/anchorKey';
-import { applyToggleMany, flashLoss, lossGesture, soloExclusiveTurnOn, toggleGesture, type ToggleGesture } from '../utils/toggleClick';
+import { applyToggleMany, soloExclusiveTurnOn, toggleGesture, type ToggleGesture } from '../utils/toggleClick';
 import {
   bucketOverview,
   overviewSample,
@@ -91,9 +99,13 @@ import { buildRowKeys, patchRowKeys, type RowKeys } from '../utils/rowKeys';
 import { peakAndTroughRate } from '../utils/peakRate';
 import { formatDeltaFacet, rateDisplayValue, rateWindowMs, toDeltaFacetLabel } from '../utils/rateMode';
 import { RateReadout, useRateMode } from './RateReadout';
-import { columnFirstLine, type ColumnFirstLineContext } from '../utils/columnFirstLine';
+import {
+  columnFirstLine,
+  type ColumnFirstLineContext,
+} from '../utils/columnFirstLine';
 import { moveColumn, readColumnOrderPref, writeColumnOrderPref } from '../utils/columnOrder';
-import { listPrefKey } from '../utils/listColumnPrefs';
+import { HISTORY_LIST_ID, listPrefKey } from '../utils/listColumnPrefs';
+import { FIXED_LIST_ID } from '../utils/monitorViews';
 import { applyFitKeepTotalWidth, fitTelegramColumnWidthPx } from '../utils/fitTelegramColumnWidth';
 import { applyWheelScrollY, wheelDeltaToPx } from '../utils/wheelScroll';
 import {
@@ -110,8 +122,52 @@ import {
   resolveFreezeBoundaryColId,
   SHEET_FIT_SLACK_PX,
 } from '../utils/freezeBoundary';
-import { TT, ttTypeClass, ttDirectionClass, ttDptDotClass } from '../utils/telegramCellStyles';
-import { PANE_HEADER_H, QUICK_FILTER_BAR_H, QUICK_FILTER_FIELD_H, TABLE_BAR_H, filterStatusRuleFadeStyle } from './ResizablePane';
+import { TT, ttAddrClass, ttTypeClass, ttDirectionClass, ttDptDotClass } from '../utils/telegramCellStyles';
+import {
+  PANE_HEADER_H, QUICK_FILTER_BAR_H, QUICK_FILTER_FIELD_H, TABLE_BAR_H,
+  filterStatusRuleFadeStyle,
+  filterStatusSeamFill,
+  filterStatusSeamThickness,
+  watchboardStatusRuleFadeStyle,
+  watchboardStatusSeamFadeStyle,
+  WATCHBOARD_SEAM,
+} from './ResizablePane';
+import { TelegramGroupChromeRow } from './TelegramGroupChrome';
+import {
+  buildExpandedBodyGroupScrollChrome,
+  rowsOverlapVerticalBand,
+  showExpandedGroupStickyClone,
+} from './GroupTelegramViewport';
+import {
+  bandGroupFoldSiblings,
+  bandGroupBlankColumn,
+  BODY_GROUP_EXPAND_LEAF_LIMIT,
+  bodyGroupBlankColumns,
+  buildBandGroupDeltaByIdentity,
+  colWatchColId,
+  colWatchPath,
+  groupableSortLevels,
+  isGroupableColId,
+  isGroupableSortKey,
+  groupFoldSiblings,
+  isBodyAllQfPath,
+  isColWatchPath,
+  isFocusWatchPath,
+  accordionCollapsedIds,
+  listAllGroupFoldNodes,
+  listBandGroupFoldNodes,
+  listBandGroupSpecs,
+  listRootGroupPaths,
+  serializeGroupPath,
+  telegramColumnGroupKey,
+  telegramGroupIdentity,
+  telegramsMatchingGroupPath,
+  type FlatListRow,
+  type GroupExpandMode,
+  type GroupFoldNode,
+} from '../utils/telegramGroupTree';
+import { FOLD_HINT, foldOptsFromEvent, nextOpenMap } from '../utils/branchFold';
+import { useTelegramGroupView } from '../hooks/useTelegramGroupView';
 import {
   classifyReadsInBuffer,
   isGroupRead,
@@ -138,6 +194,12 @@ const QI_METRICS_INTERVAL_MS = 250;
 interface TelegramTableProps {
   telegrams: Telegram[];
   /**
+   * QF-free telegram source for shared-band groups (SP + Focus + marks OK).
+   * When omitted, the table derives a Focus-only slice from `telegrams` — which
+   * is insufficient if the host already applied Quick Filter to `telegrams`.
+   */
+  bandTelegrams?: Telegram[];
+  /**
    * Telegrams that decide whether a visible Read is answered.
    * The live list passes the full buffer, including the pause backlog.
    * Omitted → the rows passed as `telegrams`.
@@ -149,6 +211,8 @@ interface TelegramTableProps {
   sortConfig: SortConfig;
   /** `additive` (ctrl/cmd-click) adds/toggles a sort level instead of replacing the whole config (#311). */
   onSort: (key: SortKey, opts?: { additive?: boolean }) => void;
+  /** Replace the full sort config (used to restore ungrouped sort after leaving group mode). */
+  onSortConfig?: (config: SortConfig) => void;
   activeFilters: ActiveFilters;
   /**
    * Values that light the row filter icons. Defaults to `activeFilters`.
@@ -250,6 +314,14 @@ interface TelegramTableProps {
    * manual pause. A plain click while manually paused does not call this.
    */
   onJumpToLive?: () => void;
+  /**
+   * App status-pill modifier catch-up: bump to scroll the list to the newest
+   * edge after the parent mixed the pause buffer. When `liveCatchUpGoLive` is
+   * true (Alt), also enable live-follow; Ctrl leaves follow off.
+   */
+  liveCatchUpRequest?: number;
+  /** Companion to liveCatchUpRequest — enable follow on this catch-up bump. */
+  liveCatchUpGoLive?: boolean;
 
   // Lifted icon-rail marks (#310): independent of mouse selection.
   markedKeys?: string[];
@@ -391,7 +463,28 @@ interface TelegramTableProps {
     fixColumn?: string | null;
     columnSeparators?: boolean;
     contentPadding?: boolean;
+    groupLeafLimit?: number;
+    groupExpandMode?: GroupExpandMode;
   }) => void;
+  /** Body grouping depth. The key column is an implicit sort level, not a sort rewrite. */
+  groupDepth?: number;
+  onGroupDepthChange?: (depth: number) => void;
+  /** Active grouping column. Absent → first groupable sort level while depth > 0. */
+  groupKey?: SortKey | null;
+  onGroupKeyChange?: (key: SortKey | null) => void;
+  groupPins?: string[][];
+  onGroupPinsChange?: (pins: string[][]) => void;
+  /** Palette index per pinned group path id. */
+  groupPinColors?: Record<string, number>;
+  onGroupPinColorsChange?: (colors: Record<string, number>) => void;
+  /** Residual body tree collapse paths. */
+  groupCollapsed?: string[];
+  onGroupCollapsedChange?: (paths: string[]) => void;
+  /** Shared-band tree collapse paths (pins ∪ Focus watch). */
+  bandCollapsed?: string[];
+  onBandCollapsedChange?: (paths: string[]) => void;
+  groupLeafLimit?: number;
+  groupExpandMode?: GroupExpandMode;
   /**
    * Ideal center width so every column fits at its current width (rail +
    * columns). Overlay scrollbars do not add gutter. Used by the monitor row
@@ -487,8 +580,47 @@ function readBoolPref(key: string, fallback: boolean): boolean {
 /** Columns whose two body lines share one order with the QF top/bottom pair. */
 type LineOrderCol = 'type' | 'source' | 'target' | 'dpt' | 'delta';
 type LineOrder = 'natural' | 'swapped';
+/** Which natural line of a two-line cell was clicked (primary = addr/type/…). */
+type CellLineSlot = 'primary' | 'secondary';
+/** Options when creating a band group from a body cell click. */
+type CreateGroupFromCellOpts = {
+  /** Clicked body line — becomes group L1 (`secondary` → local swapped order). */
+  slot?: CellLineSlot;
+  /** Anchor key of the clicked telegram — used for row-mark colour fallback. */
+  rowKey?: string;
+  /** TIME facets with the clicked slot promoted to L1 (group-local). */
+  timeFacets?: DateTimeFacet[];
+  /** VALUE facets with the clicked slot promoted to L1 (group-local). */
+  valueFacets?: ValueDisplayMode[];
+  /**
+   * Pin gesture (same map as Focus/QF icons): plain = exclusive replace,
+   * Ctrl/Cmd = collect / additive toggle. Default exclusive.
+   */
+  exclusive?: boolean;
+};
+/** Per-band-group cell chrome — line order / facets local to that group row only. */
+type BandCellChrome = {
+  /** Local L1/L2 order for line-order key columns (does not touch column prefs). */
+  lineOrder?: LineOrder;
+  timeFacets?: DateTimeFacet[];
+  valueFacets?: ValueDisplayMode[];
+};
 const LINE_ORDER_COLS: readonly LineOrderCol[] = ['type', 'source', 'target', 'dpt', 'delta'];
 const LINE_ORDER_PREF = 'telegramTable.columnLineOrder';
+const SHARED_BAND_MAX_H_PREF = 'telegramTable.sharedBandMaxHeight';
+const DEFAULT_SHARED_BAND_MAX_H = 280;
+const MIN_SHARED_BAND_MAX_H = 40;
+const MAX_SHARED_BAND_MAX_H = 560;
+
+function clampSharedBandMaxH(n: number): number {
+  return Math.min(MAX_SHARED_BAND_MAX_H, Math.max(MIN_SHARED_BAND_MAX_H, Math.round(n)));
+}
+
+function readSharedBandMaxH(key: string): number {
+  const n = Number(getPref(key));
+  return Number.isFinite(n) ? clampSharedBandMaxH(n) : DEFAULT_SHARED_BAND_MAX_H;
+}
+
 const REPEAT_BLANK_PREF = 'telegramTable.repeatBlank';
 const REPEAT_BLANK_IDS: readonly ColId[] = ['time', 'delta', 'source', 'target', 'type', 'dpt', 'value'];
 const DEFAULT_LINE_ORDERS: Record<LineOrderCol, LineOrder> = {
@@ -546,14 +678,15 @@ const getDPTLabel = (dpt_main: number | null) => {
 type TelegramRow = TelegramRowOf<Telegram>;
 
 /**
- * Height assumed for a row before any row has been measured (multi-line rows).
- * Once rows are on screen their measured height takes over (`rowHeightRef`).
+ * Height assumed for a row before any row has been measured.
+ * Matches `ROW_SHELL_H` at a 16px root (`3rem`); measured height takes over.
  */
-const ROW_ESTIMATE = 85;
+const ROW_ESTIMATE = 48;
 /** Order argument for a click that does not take a Shift range. */
 const EMPTY_ROW_KEYS: readonly string[] = [];
 /** Fill-axis overscroll rubber; rubber-bands back to the edge telegram. */
 const FILL_RUBBER_PX = Math.round(ROW_ESTIMATE / 2);
+
 /** Stable empty backlog so a missing prop does not change identity every render. */
 const EMPTY_PAUSED: Telegram[] = [];
 const EDGE_SCROLL_EPS = 20;
@@ -757,6 +890,12 @@ const CELL_PAD_Y = '0.25rem';
 const CONTENT_PAD_X_REM = 0.28;
 const TT_LINE1 = '1.4rem';
 const TT_LINE2 = '1.05rem';
+const TT_ROW_GAP = '0.05rem';
+/**
+ * Exact body-row shell height (two-line cell stack). Telegram rows and group
+ * header rows share this so the list pitch stays uniform.
+ */
+const ROW_SHELL_H = `calc(${CELL_PAD_Y} + ${CELL_PAD_Y} + ${TT_LINE1} + ${TT_LINE2} + ${TT_ROW_GAP})`;
 const cellBox: React.CSSProperties = {
   padding: `${CELL_PAD_Y} var(--tt-cell-pad-x, 0px)`,
   boxSizing: 'border-box',
@@ -768,7 +907,7 @@ const cellBox: React.CSSProperties = {
   alignItems: 'center',
   justifyItems: 'stretch',
   textAlign: 'left',
-  rowGap: '0.05rem',
+  rowGap: TT_ROW_GAP,
   lineHeight: 1.2,
 };
 
@@ -1007,6 +1146,12 @@ interface RowCellsProps {
   /** Column-wide VALUE facets (decoded / hex / …): one assignment, re-fitted per row. */
   valueFacets: readonly ValueDisplayMode[];
   onValueFacetsChange: (next: ValueDisplayMode[]) => void;
+  /**
+   * Group mode: cell-text click creates a band group from that column's key.
+   * Must not run line-order or TIME/VALUE facet switching on the body cell.
+   */
+  groupMode?: boolean;
+  onCreateGroupFromCell?: (colId: ColId, key: string, opts?: CreateGroupFromCellOpts) => void;
   actions: RowActions;
   /**
    * Device colour wash for the source cell. Mixed with the zebra base (not
@@ -1024,6 +1169,24 @@ interface RowCellsProps {
    * Comma-separated column ids; empty when this row shows every column.
    */
   blanked: string;
+  /**
+   * Group row: column that defines the group key — washed stronger so the
+   * key cell stands out while other cells show the first-by-sort telegram.
+   */
+  groupKeyColId?: ColId;
+  /** Background wash for `groupKeyColId` (group palette colour mix). */
+  groupKeyWash?: string;
+  /**
+   * When set with `groupKeyColId`, the key column shows this label instead of
+   * the summary telegram’s field (band pins). Body (Ober)gruppen omit this so
+   * the key cell keeps the summary telegram values under the key wash.
+   */
+  groupKeyLabel?: string;
+  /**
+   * Band telegram / group-header TIME: show a goto control that jumps to this
+   * telegram in the list body below.
+   */
+  onGotoInList?: () => void;
   /** Sticky left offsets (px) for frozen prefix columns; omit scrolling cols. */
   freezeLeftByColId: Record<string, number>;
   /**
@@ -1123,6 +1286,328 @@ const NBSP = '\u00a0';
 /** Same left rail as header / QF / QI so columns line up. */
 const ROW_RAIL_STYLE: React.CSSProperties = { width: RAIL_WIDTH, flexShrink: 0 };
 
+const RAIL_SIGN_STYLE: React.CSSProperties = {
+  minHeight: 0,
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  color: 'var(--text-dim)',
+  fontSize: '0.7rem',
+  fontVariantNumeric: 'tabular-nums',
+  lineHeight: 1,
+};
+
+/**
+ * Shared list telegram row shell: `.log-row` + icon rail + cells strip.
+ * Body virtualizer and QI shared band both render through this so style stays identical.
+ */
+function TelegramLogRow({
+  className,
+  style,
+  title,
+  dataIndex,
+  dataAkey,
+  dataPackFlash,
+  dataBandTelegram,
+  onMouseDown,
+  onClick,
+  rowRef,
+  pinOutlineId,
+  railSigns,
+  rowMarked,
+  markColor,
+  onRailMarkClick,
+  onRailColorClick,
+  freezeRailStyle,
+  cellsBackground,
+  packFlashId,
+  mixShrink,
+  subgroupFold,
+  children,
+}: {
+  className?: string;
+  style?: React.CSSProperties;
+  title?: string;
+  dataIndex?: number;
+  dataAkey?: string;
+  dataPackFlash?: string;
+  dataBandTelegram?: boolean;
+  onMouseDown?: (e: React.MouseEvent) => void;
+  onClick?: (e: React.MouseEvent) => void;
+  rowRef?: React.Ref<HTMLDivElement>;
+  pinOutlineId?: number;
+  railSigns: { before: boolean; after: boolean };
+  rowMarked: boolean;
+  markColor: string | null;
+  onRailMarkClick?: (e: React.MouseEvent) => void;
+  onRailColorClick?: (e: React.MouseEvent) => void;
+  freezeRailStyle: React.CSSProperties;
+  cellsBackground: string;
+  packFlashId?: number | null;
+  /** Topmost mix/leaf telegram: rail-top shrink hides that group’s telegram strip. */
+  mixShrink?: {
+    onShrink: (e: React.MouseEvent) => void;
+  };
+  /** Last of newest-N: rail-bottom chevron folds Untergruppen under the parent. */
+  subgroupFold?: {
+    expanded: boolean;
+    onToggle: (e: React.MouseEvent) => void;
+  };
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      ref={rowRef}
+      data-index={dataIndex}
+      data-akey={dataAkey}
+      data-pack-flash={dataPackFlash}
+      data-tt-band-telegram={dataBandTelegram ? '' : undefined}
+      onMouseDown={onMouseDown}
+      onClick={onClick}
+      title={title}
+      className={`log-row${className ?? ''}`}
+      style={{
+        display: 'flex',
+        // No horizontal row separator (group rows match this shell).
+        border: 'none',
+        fontSize: '0.8125rem',
+        boxSizing: 'border-box',
+        height: ROW_SHELL_H,
+        minHeight: ROW_SHELL_H,
+        maxHeight: ROW_SHELL_H,
+        overflow: 'hidden',
+        ...style,
+      }}
+    >
+      {pinOutlineId != null ? (
+        <span
+          key={pinOutlineId}
+          className={ROW_OUTLINE_FLASH_CLASS}
+          data-pin-outline={pinOutlineId}
+          aria-hidden
+        />
+      ) : null}
+      <div
+        data-row-rail=""
+        role="button"
+        tabIndex={0}
+        aria-pressed={rowMarked}
+        title={rowMarked ? 'Unmark this message' : 'Mark this message'}
+        onClick={onRailMarkClick}
+        onKeyDown={e => {
+          if (!onRailMarkClick) return;
+          if (e.key !== 'Enter' && e.key !== ' ') return;
+          e.preventDefault();
+          onRailMarkClick(e as unknown as React.MouseEvent);
+        }}
+        style={{
+          ...ROW_RAIL_STYLE,
+          alignSelf: 'stretch',
+          display: 'grid',
+          gridTemplateRows: '1fr auto 1fr',
+          cursor: onRailMarkClick ? 'pointer' : 'default',
+          ...freezeRailStyle,
+        }}
+      >
+        <div
+          aria-label={mixShrink
+            ? 'Hide group telegrams'
+            : railSigns.before ? 'A selected context anchor is after this row' : undefined}
+          data-context-rail={!mixShrink && railSigns.before ? 'before' : undefined}
+          data-tt-mix-shrink={mixShrink ? '' : undefined}
+          style={RAIL_SIGN_STYLE}
+        >
+          {mixShrink ? (
+            <button
+              type="button"
+              aria-label="Hide group telegrams"
+              title="Hide this group’s telegram list"
+              onClick={e => {
+                e.stopPropagation();
+                mixShrink.onShrink(e);
+              }}
+              style={{
+                display: 'inline-flex',
+                border: 'none',
+                background: 'transparent',
+                color: 'var(--text-dim)',
+                cursor: 'pointer',
+                padding: 0,
+                width: 14,
+                height: 14,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Shrink size={11} aria-hidden />
+            </button>
+          ) : (railSigns.before ? '∧' : null)}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '0.15rem 0' }}>
+          <button
+            type="button"
+            data-row-color=""
+            aria-label={markColor ? 'Row colour' : 'Set row colour'}
+            title={markColor
+              ? 'Row colour — click for the next palette colour (Ctrl/Cmd-click clears colour and rail mark)'
+              : 'Set a row colour (also sets the rail mark; Ctrl/Cmd-click clears)'}
+            onClick={onRailColorClick}
+            style={{
+              width: 10,
+              height: 10,
+              flexShrink: 0,
+              padding: 0,
+              borderRadius: '50%',
+              cursor: onRailColorClick ? 'pointer' : 'default',
+              background: markColor ?? 'transparent',
+              border: markColor
+                ? `1.5px solid ${markColor}`
+                : '1.5px dashed var(--text-dim)',
+              opacity: markColor ? 1 : 0.45,
+            }}
+          />
+        </div>
+        <div
+          aria-label={subgroupFold
+            ? (subgroupFold.expanded ? 'Hide subgroups' : 'Show subgroups')
+            : railSigns.after ? 'A selected context anchor is before this row' : undefined}
+          data-context-rail={!subgroupFold && railSigns.after ? 'after' : undefined}
+          data-tt-subgroup-fold={subgroupFold ? (subgroupFold.expanded ? 'open' : 'closed') : undefined}
+          style={RAIL_SIGN_STYLE}
+        >
+          {subgroupFold ? (
+            <button
+              type="button"
+              aria-expanded={subgroupFold.expanded}
+              aria-label={subgroupFold.expanded ? 'Hide subgroups' : 'Show subgroups'}
+              title={FOLD_HINT}
+              onClick={e => {
+                e.stopPropagation();
+                subgroupFold.onToggle(e);
+              }}
+              style={{
+                display: 'inline-flex',
+                border: 'none',
+                background: 'transparent',
+                color: 'var(--text-dim)',
+                cursor: 'pointer',
+                padding: 0,
+                width: 14,
+                height: 14,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              {subgroupFold.expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            </button>
+          ) : (railSigns.after ? '∨' : null)}
+        </div>
+      </div>
+      <div
+        data-row-cells=""
+        style={{
+          flex: 1,
+          minWidth: 0,
+          display: 'flex',
+          alignSelf: 'stretch',
+          background: cellsBackground,
+          position: 'relative',
+          ['--tt-freeze-bg' as string]: opaqueFreezeBackground(
+            cellsBackground === 'transparent' ? null : cellsBackground,
+          ),
+        }}
+      >
+        {packFlashId != null ? (
+          <div
+            key={packFlashId}
+            data-pack-flash-wash=""
+            aria-hidden
+            className="pack-row-flash-wash"
+          />
+        ) : null}
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** Selection / mark / context / zebra washes for a telegram log row. */
+function telegramLogRowChrome(args: {
+  key: string;
+  t: TelegramRow;
+  stripeParity: number;
+  mouseKeySet: Set<string> | ReadonlySet<string>;
+  markedSet: Set<string> | ReadonlySet<string>;
+  lastSelected: string | null | undefined;
+  contextKeys: Set<string> | ReadonlySet<string> | null | undefined;
+  markColors: MarkColorIndexMap;
+  activeTargetColors: Record<string, string>;
+  activeSourceColors: Record<string, string>;
+  railParents: ContextRailParent[];
+  deltaBeforeMs: number;
+  deltaAfterMs: number;
+  spContextWindow: boolean;
+}) {
+  const {
+    key, t, stripeParity, mouseKeySet, markedSet, lastSelected, contextKeys,
+    markColors, activeTargetColors, activeSourceColors, railParents,
+    deltaBeforeMs, deltaAfterMs, spContextWindow,
+  } = args;
+  const selected = mouseKeySet.has(key);
+  const rowMarked = markedSet.has(key);
+  const latest = selected && key === lastSelected;
+  const isContextRow = !!contextKeys?.has(key);
+  const isContext = !selected && isContextRow;
+  const markColor = markColorFromIndex(markColors[key]) ?? null;
+  const gaColor = activeTargetColors[t.target_address];
+  const sourceColor = activeSourceColors[t.source_address];
+  const stripeBase = stripeParity % 2 === 0
+    ? 'var(--bg-subtle)'
+    : 'var(--bg-panel)';
+  const sourceCellWash = sourceColor
+    ? `color-mix(in srgb, ${sourceColor} 9%, ${stripeBase})`
+    : undefined;
+  const targetCellWash = gaColor
+    ? `color-mix(in srgb, ${gaColor} 9%, ${stripeBase})`
+    : undefined;
+  const railSigns = isContextRow && railParents.length > 0
+    ? contextRailSigns(timeMs(t.timestamp), railParents, deltaBeforeMs, deltaAfterMs)
+    : { before: false, after: false };
+  const cellsBackground = latest
+    ? 'color-mix(in srgb, var(--accent-primary) 34%, transparent)'
+    : selected
+      ? 'color-mix(in srgb, var(--accent-primary) 16%, transparent)'
+      : isContext
+        ? (spContextWindow
+          ? 'color-mix(in srgb, var(--warning, #f59e0b) 6%, transparent)'
+          : 'color-mix(in srgb, var(--warning, #f59e0b) 12%, transparent)')
+        : markColor
+          ? `color-mix(in srgb, ${markColor} 9%, transparent)`
+          : stripeParity % 2 === 0 ? 'var(--bg-subtle)' : 'transparent';
+  const railBackground = rowMarked
+    ? (markColor
+      ? `color-mix(in srgb, ${markColor} 34%, transparent)`
+      : 'color-mix(in srgb, var(--text-dim) 28%, transparent)')
+    : selected
+      ? (latest
+        ? 'color-mix(in srgb, var(--accent-primary) 34%, transparent)'
+        : 'color-mix(in srgb, var(--accent-primary) 16%, transparent)')
+      : undefined;
+  return {
+    selected,
+    latest,
+    rowMarked,
+    isContextRow,
+    isContext,
+    markColor,
+    sourceCellWash,
+    targetCellWash,
+    railSigns,
+    cellsBackground,
+    railBackground,
+  };
+}
+
 /** Which Δt line carries the + (after) side: asc lists put it on top. */
 function plusOnTopFor(
   direction: 'asc' | 'desc' | null,
@@ -1132,6 +1617,9 @@ function plusOnTopFor(
   if (direction === 'desc') return false;
   return topSign === '+';
 }
+
+const GROUP_FROM_KEY_TITLE =
+  'Group this key in the band (exclusive). Ctrl-click collects additional groups.';
 
 const RowCells = React.memo(function RowCells({
   t, rowKey, visibleCols, gridTemplate, visibleColumns,
@@ -1143,8 +1631,12 @@ const RowCells = React.memo(function RowCells({
   answered, readOutcome, hasQuickTarget, hasRowFocus, hasRowFocusFilter,
   canSend, panelMatched, jobActive,
   latestTelegram, lineOrders, onToggleLineOrder,
-  timeFacets, onTimeFacetsChange, valueFacets, onValueFacetsChange, actions,
-  sourceCellWash, targetCellWash, blanked, freezeLeftByColId, colWidthPxById,
+  timeFacets, onTimeFacetsChange, valueFacets, onValueFacetsChange,
+  groupMode = false, onCreateGroupFromCell, actions,
+  sourceCellWash, targetCellWash, blanked, groupKeyColId, groupKeyWash,
+  groupKeyLabel,
+  onGotoInList,
+  freezeLeftByColId, colWidthPxById,
   contentPadXPx = 0,
 }: RowCellsProps) {
   const targetName = useMonitorTargetName();
@@ -1180,26 +1672,48 @@ const RowCells = React.memo(function RowCells({
     ...extra,
   });
   // Only the line *text* toggles order; padding / icon gutter still selects the row.
+  // In group mode, groupable columns create a band pin — TIME / Δt / Value keep
+  // their normal swap / facet gestures.
   const LINE_SWAP_TITLE = 'Swap the two lines (also swaps the Quick-Filter inputs)';
-  const lineTextProps = (id: LineOrderCol, style?: React.CSSProperties) => ({
-    title: LINE_SWAP_TITLE,
-    // Same hover wash as TIME/VALUE facets — text-sized, not the whole cell line.
-    'data-tt-cell-line': '',
-    style: {
-      cursor: 'pointer' as const,
-      display: 'inline-block' as const,
-      width: 'max-content',
-      maxWidth: '100%',
-      boxSizing: 'border-box' as const,
-      verticalAlign: 'top' as const,
-      // Caller overrides last (e.g. address row: flex + ellipsis, icons at edge).
-      ...style,
-    },
-    onClick: (e: React.MouseEvent) => {
-      e.stopPropagation();
-      onToggleLineOrder(id);
-    },
-  });
+  const lineTextProps = (
+    id: LineOrderCol,
+    style?: React.CSSProperties,
+    slot: CellLineSlot = 'primary',
+  ) => {
+    const canGroup = groupMode && isGroupableColId(id);
+    return {
+      title: canGroup ? GROUP_FROM_KEY_TITLE : LINE_SWAP_TITLE,
+      // Same hover wash as TIME/VALUE facets — text-sized, not the whole cell line.
+      'data-tt-cell-line': '',
+      style: {
+        cursor: 'pointer' as const,
+        display: 'inline-block' as const,
+        width: 'max-content',
+        maxWidth: '100%',
+        boxSizing: 'border-box' as const,
+        verticalAlign: 'top' as const,
+        // Caller overrides last (e.g. address row: flex + ellipsis, icons at edge).
+        ...style,
+      },
+      onClick: (e: React.MouseEvent) => {
+        e.stopPropagation();
+        if (canGroup) {
+          const gesture = toggleGesture(e);
+          if (gesture.kind !== 'toggle') return;
+          const key = telegramColumnGroupKey(t, id);
+          if (key) {
+            onCreateGroupFromCell?.(id, key, {
+              slot,
+              rowKey,
+              exclusive: gesture.exclusive,
+            });
+          }
+          return;
+        }
+        onToggleLineOrder(id);
+      },
+    };
+  };
   const gridStyle = useMemo<React.CSSProperties>(
     () => ({ ...ROW_GRID_BASE, gridTemplateColumns: gridTemplate }),
     [gridTemplate],
@@ -1217,18 +1731,49 @@ const RowCells = React.memo(function RowCells({
       return <div className={TT.cell} style={cellBox} data-repeat-blank="" aria-hidden />;
     }
     switch (id) {
-      case 'time':
-        return (
+      case 'time': {
+        const timePair = (
           <DateTimeFacetPair
             value={t.timestamp}
             withCentiseconds
             allowFocus={false}
-            className={TT.cell}
-            style={cellBox}
+            className={onGotoInList ? undefined : TT.cell}
+            style={onGotoInList
+              ? {
+                  flex: 1,
+                  minWidth: 0,
+                  display: 'grid',
+                  gridTemplateRows: `${TT_LINE1} ${TT_LINE2}`,
+                  alignItems: 'center',
+                  rowGap: '0.05rem',
+                }
+              : cellBox}
             assignment={timeFacets}
             onAssignmentChange={onTimeFacetsChange}
           />
         );
+        if (!onGotoInList) return timePair;
+        return (
+          <div
+            className={TT.cell}
+            style={{
+              ...cellBox,
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.12rem',
+              minWidth: 0,
+            }}
+          >
+            {timePair}
+            <span data-tt-group-goto="">
+              <TelegramWhenJump
+                onJump={onGotoInList}
+                jumpLabel="Jump to this telegram in the list below"
+              />
+            </span>
+          </div>
+        );
+      }
 
       case 'delta': {
         // + / − slots host the per-side context controls (after / before) while
@@ -1302,7 +1847,7 @@ const RowCells = React.memo(function RowCells({
           <>
             {leading(!plusOnTop, bottom.sign, bottom.value !== '')}
             <span style={{ minWidth: 0, overflow: 'hidden' }}>
-              <span {...lineTextProps('delta', DELTA_VALUE)}>{bottom.value}</span>
+              <span {...lineTextProps('delta', DELTA_VALUE, 'secondary')}>{bottom.value}</span>
             </span>
           </>
         );
@@ -1409,7 +1954,7 @@ const RowCells = React.memo(function RowCells({
         const name = (
           <div className={`${TT.subtitle} subtitle-name`} style={LINE2_TEXT}>
             <span
-              {...lineTextProps('source')}
+              {...lineTextProps('source', undefined, 'secondary')}
               title={
                 visibleColumns.sourceName
                   ? (t.source_name ? `${t.source_name} — ${LINE_SWAP_TITLE}` : LINE_SWAP_TITLE)
@@ -1548,7 +2093,7 @@ const RowCells = React.memo(function RowCells({
         const name = (
           <div className={`${TT.subtitle} ${TT.subtitleTargetName} subtitle-name`} style={LINE2_TEXT}>
             <span
-              {...lineTextProps('target')}
+              {...lineTextProps('target', undefined, 'secondary')}
               title={
                 visibleColumns.targetName
                   ? (t.target_name ? `${t.target_name} — ${LINE_SWAP_TITLE}` : LINE_SWAP_TITLE)
@@ -1620,7 +2165,7 @@ const RowCells = React.memo(function RowCells({
         );
         const dirLine = (
           <div className={ttDirectionClass(t.direction)} style={LINE2_TEXT}>
-            <span {...lineTextProps('type')}>
+            <span {...lineTextProps('type', undefined, 'secondary')}>
               {t.direction === 'Outgoing' ? 'Outgoing' : 'Incoming'}
             </span>
           </div>
@@ -1680,7 +2225,7 @@ const RowCells = React.memo(function RowCells({
         const descLine = (
           <div className={TT.dptSubtitle} style={LINE2_TEXT}>
             <span
-              {...lineTextProps('dpt')}
+              {...lineTextProps('dpt', undefined, 'secondary')}
               title={dptDesc ? `${dptDesc} — ${LINE_SWAP_TITLE}` : LINE_SWAP_TITLE}
             >
               {dptDesc || NBSP}
@@ -1731,19 +2276,53 @@ const RowCells = React.memo(function RowCells({
     <div data-tt-col-grid="" style={gridStyle}>
       {visibleCols.map(c => {
         const left = freezeLeftByColId[c.id];
-        const cell = renderCell(c.id);
-        if (left == null) return <React.Fragment key={c.id}>{cell}</React.Fragment>;
+        const isGroupKey = groupKeyColId != null && c.id === groupKeyColId;
+        const cell = isGroupKey && groupKeyLabel != null && groupKeyLabel !== ''
+          ? (
+              <div className={TT.cell} style={cellBox}>
+                <span
+                  className={
+                    c.id === 'source' ? `mono-addr ${ttAddrClass('source')}`
+                      : c.id === 'target' ? `mono-addr ${ttAddrClass('target')}`
+                        : c.id === 'type' ? TT.type
+                          : c.id === 'dpt' ? TT.dptKey
+                            : undefined
+                  }
+                  style={{
+                    fontWeight: 600,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    minWidth: 0,
+                  }}
+                  title={groupKeyLabel}
+                >
+                  {groupKeyLabel}
+                </span>
+                <span aria-hidden />
+              </div>
+            )
+          : renderCell(c.id);
+        if (left == null && !isGroupKey) {
+          return <React.Fragment key={c.id}>{cell}</React.Fragment>;
+        }
         return (
           <div
             key={c.id}
-            data-tt-freeze-sticky=""
+            data-tt-freeze-sticky={left != null ? '' : undefined}
+            data-tt-group-key={isGroupKey ? '' : undefined}
             style={{
-              position: 'sticky',
-              left,
-              zIndex: FREEZE_COL_Z,
+              ...(left != null
+                ? { position: 'sticky' as const, left, zIndex: FREEZE_COL_Z }
+                : null),
               minWidth: 0,
               alignSelf: 'stretch',
-              background: 'var(--tt-freeze-bg, var(--bg-dark))',
+              height: '100%',
+              boxSizing: 'border-box',
+              background: isGroupKey && groupKeyWash
+                ? groupKeyWash
+                : (left != null ? 'var(--tt-freeze-bg, var(--bg-dark))' : undefined),
+              ...(isGroupKey ? { fontWeight: 600 } : null),
             }}
           >
             {cell}
@@ -1763,7 +2342,7 @@ const RowCells = React.memo(function RowCells({
 
 
 const TelegramTableImpl: React.FC<TelegramTableProps> = ({
-  telegrams, readPhaseTelegrams, visibleColumns, onToggleColumn, sortConfig, onSort, activeFilters, filterIconFilters, onQuickFilter, onQuickVisualize, onQuickTarget, canSend, onGotoTelegram,
+  telegrams, bandTelegrams: bandTelegramsProp, readPhaseTelegrams, visibleColumns, onToggleColumn, sortConfig, onSort, onSortConfig, activeFilters, filterIconFilters, onQuickFilter, onQuickVisualize, onQuickTarget, canSend, onGotoTelegram,
   latestTelegram, onAltSend, onCtrlSend, sendPanelAddresses,
   activeSendJobAddresses,
   gaJobStatuses,
@@ -1773,7 +2352,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   listFollow, onListFollowChange, listAnchorKey, listAnchorOffset = 0, onListAnchorKeyChange,
   isPaused = false, isManualPause = false, filtersEnabled = true, pausedCount = 0,
   pausedTelegrams = EMPTY_PAUSED,
-  onPauseFlush, onPauseReveal, onJumpToLive,
+  onPauseFlush, onPauseReveal, onJumpToLive, liveCatchUpRequest = 0, liveCatchUpGoLive = false,
   markedKeys, onMarkedKeysChange,
   mouseSelectedKeys, onMouseSelectedKeysChange, lastSelectedKey, onLastSelectedKeyChange,
   infoBarOpen, onInfoBarOpenChange,
@@ -1806,6 +2385,20 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   columnPrefNamespace,
   onColumnLayoutChange,
   onSheetMinWidthChange,
+  groupDepth: groupDepthProp = 0,
+  onGroupDepthChange,
+  groupKey: groupKeyProp = null,
+  onGroupKeyChange,
+  groupPins: groupPinsProp,
+  onGroupPinsChange,
+  groupPinColors: groupPinColorsProp,
+  onGroupPinColorsChange,
+  groupCollapsed: groupCollapsedProp,
+  onGroupCollapsedChange,
+  bandCollapsed: bandCollapsedProp,
+  onBandCollapsedChange,
+  groupLeafLimit: groupLeafLimitProp,
+  groupExpandMode: groupExpandModeProp,
 }) => {
   // Column layout prefs live under `list.<namespace>.*` when a namespace is
   // given (multi-view tabs); without one they use the legacy global keys.
@@ -1813,6 +2406,9 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   const widthsPrefKey = columnPrefNamespace ? listPrefKey(columnPrefNamespace, 'columnWidths') : COLUMN_WIDTHS_PREF;
   const orderPrefKey = columnPrefNamespace ? listPrefKey(columnPrefNamespace, 'columnOrder') : undefined;
   const lineOrderPrefKey = columnPrefNamespace ? listPrefKey(columnPrefNamespace, 'columnLineOrder') : LINE_ORDER_PREF;
+  const sharedBandMaxHPrefKey = columnPrefNamespace
+    ? `list.${columnPrefNamespace}.sharedBandMaxHeight`
+    : SHARED_BAND_MAX_H_PREF;
   const repeatBlankPrefKey = columnPrefNamespace ? listPrefKey(columnPrefNamespace, 'repeatBlank') : REPEAT_BLANK_PREF;
   const fixColumnPrefKey = columnPrefNamespace ? listPrefKey(columnPrefNamespace, 'fixColumn') : FIX_COLUMN_PREF;
   const columnSeparatorsPrefKey = columnPrefNamespace
@@ -1829,6 +2425,8 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   const parentRef = useRef<HTMLDivElement>(null);
   const overviewRef = useRef<HTMLCanvasElement>(null);
   const colHRef = useRef<HTMLDivElement>(null);
+  /** Outer col-header chrome — cyan grouping ceiling sits on its top edge. */
+  const colHeaderWrapRef = useRef<HTMLDivElement>(null);
   const infoHRef = useRef<HTMLDivElement>(null);
   const qfHRef = useRef<HTMLDivElement>(null);
   const chromeRef = useRef<HTMLDivElement>(null);
@@ -1907,6 +2505,49 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   // by the whole column: one assignment, every row follows it.
   const [timeFacets, setTimeFacets] = useState<DateTimeFacet[]>(() => [...DATE_TIME_FACETS]);
   const [valueFacets, setValueFacets] = useState<ValueDisplayMode[]>(() => [...DEFAULT_VALUE_FACETS]);
+  /** Shared-band max height — cyan seam is the row-resize handle. */
+  const [sharedBandMaxH, setSharedBandMaxH] = useState(() => readSharedBandMaxH(sharedBandMaxHPrefKey));
+  const [bandResizeDragging, setBandResizeDragging] = useState(false);
+  const handleBandResizeStart = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startY = e.clientY;
+    const startH = sharedBandMaxH;
+    let latest = startH;
+    let raf = 0;
+    beginPaneDrag();
+    setBandResizeDragging(true);
+    const onMove = (ev: MouseEvent) => {
+      // Seam sits under the band: drag down grows the band, drag up shrinks it.
+      latest = clampSharedBandMaxH(startH + (ev.clientY - startY));
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        setSharedBandMaxH(latest);
+      });
+    };
+    const onUp = () => {
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      if (raf) cancelAnimationFrame(raf);
+      setBandResizeDragging(false);
+      setSharedBandMaxH(latest);
+      setPref(sharedBandMaxHPrefKey, String(latest));
+      endPaneDrag();
+    };
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'row-resize';
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+  }, [sharedBandMaxH, sharedBandMaxHPrefKey]);
+
+  const resetBandMaxH = useCallback(() => {
+    setSharedBandMaxH(DEFAULT_SHARED_BAND_MAX_H);
+    setPref(sharedBandMaxHPrefKey, String(DEFAULT_SHARED_BAND_MAX_H));
+  }, [sharedBandMaxHPrefKey]);
+
   const [draggingColumn, setDraggingColumn] = useState<ColId | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: ColId; side: 'before' | 'after' } | null>(null);
   // Which column's right-edge divider is closest to the pointer in the header.
@@ -2355,8 +2996,12 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     (sourceFocusOn && sourceFilterCount > 0) ||
     (targetFocusOn && targetFilterCount > 0);
   focusIsFilteringRef.current = focusIsFiltering;
+  // Focus power stays in the column header and owns the orange floor rule
+  // whenever QF is not already carrying it.
   const colHeaderOwnsStatusRule = !qfOwnsStatusRule && focusIsFiltering;
   const [statusRuleFadeTop, setStatusRuleFadeTop] = useState<number | null>(null);
+  /** Root-relative top of the cyan ceiling — right vertical seam meets here. */
+  const [groupRightSeamTop, setGroupRightSeamTop] = useState<number | null>(null);
   // Top stroke is white while QF is closed or its power is off. An open,
   // powered QF keeps the gray or orange status rule as that edge.
   // The left stroke is drawn only while the SP filter is off; the right
@@ -2400,7 +3045,6 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
       : PANE_HEADER_H;
   useLayoutEffect(() => {
     let raf = 0;
-    let collapseTimer = 0;
     let lastSeamTop: number | null = null;
     let lastFadeTop: number | null = null;
     let lastChromeH = -1;
@@ -2424,15 +3068,10 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
         publishFadeTop(null);
         return;
       }
-      // QI/QF height animation would otherwise re-render App every frame.
-      if (chrome.querySelector('[data-collapse-phase]')) {
-        window.clearTimeout(collapseTimer);
-        collapseTimer = window.setTimeout(() => {
-          collapseTimer = 0;
-          reportNow();
-        }, COLLAPSE_MS + 16);
-        return;
-      }
+      // During QI/QF height animation the horiz rule meet-point moves — keep
+      // publishing seamTop every frame so the vertical status/cap seam height
+      // rides with it (gray cap = seamTop − header).
+      const collapsing = !!chrome.querySelector('[data-collapse-phase]');
       const chromeTop = chrome.getBoundingClientRect().top;
       const rootTop = root?.getBoundingClientRect().top ?? chromeTop;
       const publish = (chromeRelTop: number, ruleEl: HTMLElement | null) => {
@@ -2451,23 +3090,25 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
         if (!bar || bar.getBoundingClientRect().height < 1) {
           publishSeamTop(PANE_HEADER_H);
           publishFadeTop(null);
-          return;
+        } else {
+          publish(Math.round(bar.getBoundingClientRect().bottom - chromeTop), bar);
         }
-        publish(Math.round(bar.getBoundingClientRect().bottom - chromeTop), bar);
-        return;
-      }
-      if (colHeaderOwnsStatusRule) {
+      } else if (colHeaderOwnsStatusRule) {
         const col = colHRef.current;
         if (!col || col.getBoundingClientRect().height < 1) {
           publishSeamTop(PANE_HEADER_H);
           publishFadeTop(null);
-          return;
+        } else {
+          publish(Math.round(col.getBoundingClientRect().bottom - chromeTop), col);
         }
-        publish(Math.round(col.getBoundingClientRect().bottom - chromeTop), col);
-        return;
+      } else {
+        publishSeamTop(PANE_HEADER_H);
+        publishFadeTop(null);
       }
-      publishSeamTop(PANE_HEADER_H);
-      publishFadeTop(null);
+      if (collapsing) {
+        // RO can miss CSS grid-template-rows frames — pump until settle.
+        schedule();
+      }
     };
 
     const schedule = () => {
@@ -2507,7 +3148,6 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     return () => {
       ro.disconnect();
       if (raf) cancelAnimationFrame(raf);
-      window.clearTimeout(collapseTimer);
     };
   }, [
     onFilterStatusSeamTopChange, qfOwnsStatusRule, colHeaderOwnsStatusRule,
@@ -2640,6 +3280,8 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     }
     return active;
   }, [targetColors]);
+  /** Filled once rail mark colours are mounted — used when creating band groups. */
+  const markColorsForGroupRef = useRef<MarkColorIndexMap>({});
   const [internalContextForAll, setInternalContextForAll] = useState(true);
   const contextForAll = contextForAllMatches ?? internalContextForAll;
   const setContextForAll = useCallback((val: boolean) => {
@@ -2700,6 +3342,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
       return focusAnchor(t);
     };
   }, [focusAnchor, contextKeys, markedSet, mouseKeySet]);
+  // Focus filters the sorted telegram list from the column header (always).
   const listMatch = useMemo(() => {
     if (!quickMatch) return focusMatch;
     if (!focusMatch) return quickMatch;
@@ -2716,6 +3359,21 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     const filtered = listMatch ? filterWithEdgeCache(quickCache, telegrams, listMatch) : telegrams;
     return dropOrphanStructuralContextRows(filtered, contextKeys, contextPinKeys);
   }, [telegrams, listMatch, quickCache, contextKeys, contextPinKeys]);
+
+  /**
+   * Band groups: SP+Focus only (host `bandTelegrams` or Focus slice) — never
+   * body QF. No separate band Quick Filter.
+   */
+  const bandSourceTelegrams = useMemo(() => {
+    const raw = bandTelegramsProp
+      ?? (focusMatch
+        ? (readPhaseTelegrams ?? telegrams).filter(focusMatch)
+        : (readPhaseTelegrams ?? telegrams));
+    return dropOrphanStructuralContextRows(raw, contextKeys, contextPinKeys);
+  }, [
+    bandTelegramsProp, readPhaseTelegrams, telegrams, focusMatch,
+    contextKeys, contextPinKeys,
+  ]);
 
   const gaReadIndex = useGaReadResponseIndex();
 
@@ -2852,11 +3510,21 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
       return direction === 'desc' ? b.deltaMs - a.deltaMs : a.deltaMs - b.deltaMs;
     }), []);
 
+  const [localGroupKey, setLocalGroupKey] = useState<SortKey | null>(null);
+  const clearGroupKey = useCallback(() => {
+    setLocalGroupKey(null);
+    onGroupKeyChange?.(null);
+  }, [onGroupKeyChange]);
+
   const handleDeltaHeaderClick = useCallback(() => {
     if (!deltaSortActive) {
       setDeltaFrozenRows(sortByDelta(naturalTelegramRows, 'desc'));
       setDeltaSortDirection('desc');
       setDeltaSortActive(true);
+      if (groupDepthProp > 0) {
+        onGroupDepthChange?.(0);
+        clearGroupKey();
+      }
       if (onListFollowChange) {
         preDeltaSortFollowRef.current = listFollow ?? true;
         onListFollowChange(false);
@@ -2866,7 +3534,10 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
       setDeltaSortDirection(nextDir);
       setDeltaFrozenRows(prev => (prev ? sortByDelta(prev, nextDir) : prev));
     }
-  }, [deltaSortActive, deltaSortDirection, naturalTelegramRows, sortByDelta, listFollow, onListFollowChange]);
+  }, [
+    deltaSortActive, deltaSortDirection, naturalTelegramRows, sortByDelta, listFollow,
+    onListFollowChange, groupDepthProp, onGroupDepthChange, clearGroupKey,
+  ]);
 
   const exitDeltaSort = useCallback(() => {
     if (!deltaSortActive) return;
@@ -2879,6 +3550,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   }, [deltaSortActive, onListFollowChange]);
 
   // A real column header click always exits delta-sort before applying its own sort.
+  // Grouping does not lock or rewrite these levels.
   const handleColumnSort = useCallback((key: SortKey, opts?: { additive?: boolean }) => {
     exitDeltaSort();
     onSort(key, opts);
@@ -2914,6 +3586,653 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   );
 
   const telegramRows = deltaSortActive && deltaFrozenRows ? deltaFrozenRows : naturalTelegramRows;
+
+  const groupDepth = deltaSortActive ? 0 : Math.max(0, groupDepthProp);
+  /** Blue ceiling seam / cell-create while grouping power is on. */
+  const groupingSeamActive = groupDepth > 0;
+  // Column chosen by Layers. Parent `groupKey` wins; otherwise the first
+  // groupable sort level (views saved before the key was stored on its own).
+  const activeGroupKey: SortKey | null = !groupingSeamActive
+    ? null
+    : (groupKeyProp && isGroupableSortKey(groupKeyProp)
+      ? groupKeyProp
+      : (localGroupKey && isGroupableSortKey(localGroupKey)
+        ? localGroupKey
+        : (groupableSortLevels(sortConfig)[0]?.key ?? null)));
+  // Key column is implicit sort level 1 for grouping only — sortConfig stays as the user set it.
+  const groupingSortConfig = useMemo(
+    () => (activeGroupKey ? promoteGroupKeyPrimary(sortConfig, activeGroupKey) : sortConfig),
+    [sortConfig, activeGroupKey],
+  );
+  /** Pin-band open chrome — owned by QI / pins, not by the Layers body toggle. */
+  const [bandOpen, setBandOpen] = useState(false);
+  const GROUP_MODE_ANIM_MS = 220;
+  const groupPins = groupPinsProp ?? [];
+  const groupPinColors = groupPinColorsProp ?? {};
+  const [internalGroupPinColors, setInternalGroupPinColors] = useState<Record<string, number>>(
+    () => groupPinColorsProp ?? {},
+  );
+  useEffect(() => {
+    if (groupPinColorsProp) setInternalGroupPinColors(groupPinColorsProp);
+  }, [groupPinColorsProp]);
+  const effectiveGroupPinColors = onGroupPinColorsChange ? groupPinColors : internalGroupPinColors;
+  const setGroupPinColors = useCallback((next: Record<string, number>) => {
+    if (!onGroupPinColorsChange) setInternalGroupPinColors(next);
+    onGroupPinColorsChange?.(next);
+  }, [onGroupPinColorsChange]);
+  const groupCollapsedList = groupCollapsedProp ?? [];
+  const groupCollapsedSet = useMemo(() => new Set(groupCollapsedList), [groupCollapsedList]);
+  const bandCollapsedList = bandCollapsedProp ?? [];
+  const bandCollapsedSet = useMemo(() => new Set(bandCollapsedList), [bandCollapsedList]);
+  const [internalExpandMode, setInternalExpandMode] = useState<GroupExpandMode>(
+    () => groupExpandModeProp ?? 'mixAndSubgroups',
+  );
+  useEffect(() => {
+    if (groupExpandModeProp) setInternalExpandMode(groupExpandModeProp);
+  }, [groupExpandModeProp]);
+  /** Body expand strip: telegrams n+1…n+9 under the group row (n = summary). */
+  const effectiveLeafLimit = BODY_GROUP_EXPAND_LEAF_LIMIT;
+  const effectiveExpandMode = internalExpandMode;
+  void groupLeafLimitProp;
+
+  // Shared band is pins only — Focus stays in the column header and filters
+  // the flat body list (no Watchboard Focus partition / QI Focus migration).
+  const watchboardActive = false;
+  /** Flat body + QF under the header are always shown (no group-mode eye). */
+  const bodyUnderHeaderVisible = true;
+  const focusSourcesForBand: string[] = [];
+  const focusTargetsForBand: string[] = [];
+  /** Parent path ids whose Untergruppen are folded (newest-N strip stays visible). */
+  const [subgroupsFoldedList, setSubgroupsFoldedList] = useState<string[]>([]);
+  const subgroupsFoldedSet = useMemo(
+    () => new Set(subgroupsFoldedList),
+    [subgroupsFoldedList],
+  );
+  const toggleSubgroupsFold = useCallback((parentPath: string[]) => {
+    const id = serializeGroupPath(parentPath);
+    setSubgroupsFoldedList(prev => (
+      prev.includes(id) ? prev.filter(p => p !== id) : [...prev, id]
+    ));
+  }, []);
+  // Body groups: accordion Expand/Shrink on group rows (telegrams only).
+  const userExpandedBodyGroupsRef = useRef<Set<string>>(new Set());
+
+  const bandFoldNodes = useMemo(
+    () => listBandGroupFoldNodes(
+      bandSourceTelegrams,
+      groupingSortConfig,
+      groupDepth,
+      groupPins,
+      watchboardActive,
+      focusSourcesForBand,
+      focusTargetsForBand,
+    ),
+    [
+      bandSourceTelegrams, groupingSortConfig, groupDepth, groupPins, watchboardActive,
+      focusSourcesForBand, focusTargetsForBand,
+    ],
+  );
+
+  const bandRootPaths = useMemo(
+    () => listBandGroupSpecs({
+      // Pins stay in the band view even when group mode is off.
+      pins: groupPins,
+      watchboard: watchboardActive,
+      focusSources: focusSourcesForBand,
+      focusTargets: focusTargetsForBand,
+    }).map(s => s.path),
+    [groupPins, watchboardActive, focusSourcesForBand, focusTargetsForBand],
+  );
+
+  // Body fold helpers use the full SP/QF list — groups never hide body telegrams.
+  const bodyFoldNodes = useMemo(
+    () => (groupDepth > 0 ? listAllGroupFoldNodes(telegramRows, groupingSortConfig, groupDepth) : []),
+    [telegramRows, groupingSortConfig, groupDepth],
+  );
+
+  // Enforce accordion for every groupable column. Empty/stale collapsed ids
+  // (classic after switching Source→Target) must not leave every group open.
+  // Stable Set identity when the id list is unchanged (avoids body rebuild churn).
+  const bodyCollapsedIdsKey = useMemo(() => {
+    if (groupDepth <= 0 || bodyFoldNodes.length === 0) {
+      return [...groupCollapsedSet].sort().join('\0');
+    }
+    const preferred = [...userExpandedBodyGroupsRef.current][0] ?? null;
+    return accordionCollapsedIds(bodyFoldNodes, groupCollapsedList, preferred)
+      .slice()
+      .sort()
+      .join('\0');
+  }, [groupDepth, bodyFoldNodes, groupCollapsedSet, groupCollapsedList]);
+
+  const bodyCollapsedForView = useMemo(() => {
+    if (!bodyCollapsedIdsKey) return new Set<string>();
+    return new Set(bodyCollapsedIdsKey.split('\0'));
+  }, [bodyCollapsedIdsKey]);
+
+  /** Context rows must not eat into groupLeafLimit (newest-N is primary-only). */
+  const groupContextIdentities = useMemo(() => {
+    if (!contextKeys?.size) return null;
+    const ids = new Set<string>();
+    for (const t of telegramRows) {
+      if (contextKeys.has(anchorKey(t))) ids.add(telegramGroupIdentity(t));
+    }
+    for (const t of bandSourceTelegrams) {
+      if (contextKeys.has(anchorKey(t))) ids.add(telegramGroupIdentity(t));
+    }
+    return ids.size > 0 ? ids : null;
+  }, [contextKeys, telegramRows, bandSourceTelegrams]);
+
+  const groupView = useTelegramGroupView({
+    telegrams: bandSourceTelegrams,
+    bodyTelegrams: telegramRows,
+    sortConfig: groupingSortConfig,
+    groupDepth,
+    leafLimit: effectiveLeafLimit,
+    expandMode: effectiveExpandMode,
+    bodyCollapsed: bodyCollapsedForView,
+    subgroupsFolded: subgroupsFoldedSet,
+    bandCollapsed: bandCollapsedSet,
+    pins: groupPins,
+    watchboard: watchboardActive,
+    focusSources: focusSourcesForBand,
+    focusTargets: focusTargetsForBand,
+    deltaSortActive,
+    // Strict QF pattern only — not force-included context/marks — so body
+    // group rows / Obergruppe summary follow QF matches by sort.
+    bodyQfMatch: pillQuick,
+    contextIdentities: groupContextIdentities,
+    contextBeforeMs: deltaBeforeMs,
+    contextAfterMs: deltaAfterMs,
+  });
+
+  /**
+   * Between col-header L2 and L3 while grouping: the body Obergruppe (or sole
+   * root) — full group chrome including icon rail that occupies the header
+   * rail slot for that band.
+   */
+  const groupingHeaderObergruppe = useMemo((): Extract<FlatListRow, { kind: 'group' }> | null => {
+    if (!groupingSeamActive) return null;
+    for (const row of groupView.bodyRows) {
+      if (row.kind === 'group' && row.summary) return row;
+    }
+    return null;
+  }, [groupingSeamActive, groupView.bodyRows]);
+
+  const groupingHeaderPreviewRow = useMemo((): TelegramRow | null => {
+    const g = groupingHeaderObergruppe;
+    if (!g?.summary) return null;
+    const id = telegramGroupIdentity(g.summary);
+    const base = groupView.rowByIdentity.get(id) ?? g.summary;
+    return {
+      ...base,
+      deltaMs: null,
+      deltaStr: null,
+      deltaNextStr: null,
+    } as TelegramRow;
+  }, [groupingHeaderObergruppe, groupView.rowByIdentity]);
+
+  /** Animate Obergruppe strip between col-header L2 and L3. */
+  const headerOberOpen = Boolean(
+    bodyUnderHeaderVisible && groupingSeamActive && groupingHeaderObergruppe,
+  );
+  const headerOberFold = useCollapse(headerOberOpen);
+  // L1+L2 and L3 keep fixed heights while the strip opens — only the gap moves.
+  const headerTopBandH = Math.round((TABLE_BAR_H * 2) / 3);
+  const headerBotBandH = TABLE_BAR_H - headerTopBandH;
+  const heldHeaderOberRef = useRef<{
+    g: Extract<FlatListRow, { kind: 'group' }>;
+    preview: TelegramRow;
+  } | null>(null);
+  if (groupingHeaderObergruppe && groupingHeaderPreviewRow) {
+    heldHeaderOberRef.current = {
+      g: groupingHeaderObergruppe,
+      preview: groupingHeaderPreviewRow,
+    };
+  }
+  const heldHeaderOber = headerOberFold.mounted ? heldHeaderOberRef.current : null;
+
+  useEffect(() => {
+    if (!groupingSeamActive) {
+      // Leaving body grouping — pin band stays owned by QI / pins, not Layers.
+      setSubgroupsFoldedList([]);
+    }
+  }, [groupingSeamActive]);
+
+  // Band open-state follows pin membership while QI is open.
+  // QI close always collapses the group area — Layers must not reopen it.
+  useEffect(() => {
+    if (!infoOpen) {
+      setBandOpen(false);
+      return;
+    }
+    setBandOpen(groupView.bandRows.length > 0);
+  }, [groupView.bandRows.length, infoOpen]);
+
+  // Cyan right-edge seam meet-point: top of the column-header chrome (horiz rule).
+  useLayoutEffect(() => {
+    if (!groupingSeamActive) {
+      setGroupRightSeamTop(null);
+      return;
+    }
+    let raf = 0;
+    let lastTop: number | null = null;
+    const report = () => {
+      const root = tableRootRef.current;
+      const wrap = colHeaderWrapRef.current;
+      if (!root || !wrap) {
+        if (lastTop != null) {
+          lastTop = null;
+          setGroupRightSeamTop(null);
+        }
+        return;
+      }
+      const top = Math.round(wrap.getBoundingClientRect().top - root.getBoundingClientRect().top);
+      if (top === lastTop) return;
+      lastTop = top;
+      setGroupRightSeamTop(top);
+    };
+    const schedule = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        report();
+      });
+    };
+    report();
+    const root = tableRootRef.current;
+    const wrap = colHeaderWrapRef.current;
+    const chrome = chromeRef.current;
+    if (!root || !wrap) return;
+    const ro = new ResizeObserver(schedule);
+    ro.observe(root);
+    ro.observe(wrap);
+    if (chrome) ro.observe(chrome);
+    return () => {
+      ro.disconnect();
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [groupingSeamActive, infoOpen, quickFold.mounted]);
+
+  const displayBandRows = groupView.bandRows;
+  const showSharedBand = displayBandRows.length > 0;
+
+  // Flat body always shows every SP/QF telegram — independent of the group band.
+  const groupedBody = !groupView.useFlatBody;
+  const virtualSourceRows = groupedBody ? null : telegramRows;
+  const virtualFlatRows = groupedBody ? groupView.bodyRows : null;
+  /**
+   * Group row is the first telegram by sort; the other telegrams are below it.
+   * Headers stick at the top. Expand/Shrink sits on the rail toward those rows.
+   */
+  const groupFoldAtTop = false;
+
+  const groupStickAtBottom = false;
+
+  /**
+   * Accordion (Ober)gruppe that currently shows an expand strip (plain TG rows
+   * n+1…n+9). Obergruppe chrome lives only in the column header — never painted
+   * in the telegram list. Untergruppen may still stick at the list edge.
+   */
+  const expandedBodyGroup = useMemo(() => {
+    if (!virtualFlatRows) return null;
+    for (let i = 0; i < virtualFlatRows.length; i++) {
+      const row = virtualFlatRows[i];
+      if (row?.kind !== 'group' || row.collapsed) continue;
+      const pathId = serializeGroupPath(row.path);
+      const next = virtualFlatRows[i + 1];
+      if (next?.kind === 'telegram' && serializeGroupPath(next.path) === pathId) {
+        return { row, index: i, isObergruppe: isBodyAllQfPath(row.path) };
+      }
+    }
+    return null;
+  }, [virtualFlatRows]);
+
+  /** Keep expanded group header at the same viewport Y across accordion reshape. */
+  const expandGroupPinRef = useRef<{ pathId: string; viewOffset: number } | null>(null);
+  const virtualFlatRowsRef = useRef(virtualFlatRows);
+  virtualFlatRowsRef.current = virtualFlatRows;
+  const virtualizerRef = useRef<Virtualizer<HTMLDivElement, Element> | null>(null);
+  const expandPinLiveEdgeRef = useRef<'top' | 'bottom'>('top');
+  const expandPinOppositeSpacerRef = useRef(0);
+
+  const applyTreeFold = useCallback((
+    path: string[],
+    e: React.MouseEvent,
+    args: {
+      collapsedSet: ReadonlySet<string>;
+      collapsedList: string[];
+      nodes: readonly GroupFoldNode[];
+      siblingsOf: (nodes: readonly GroupFoldNode[], path: string[]) => GroupFoldNode[];
+      userExpanded?: React.MutableRefObject<Set<string>>;
+      onChange: (next: string[]) => void;
+    },
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const id = serializeGroupPath(path);
+    const open = !args.collapsedSet.has(id);
+    const opts = foldOptsFromEvent(e, open);
+    if (!opts || opts.open === undefined) return;
+
+    const nodes = args.nodes;
+    const target = nodes.find(n => n.id === id);
+    if (!target) {
+      const wasOpen = !args.collapsedSet.has(id);
+      if (args.userExpanded) {
+        if (wasOpen) args.userExpanded.current.delete(id);
+        else args.userExpanded.current.add(id);
+      }
+      const next = wasOpen
+        ? [...args.collapsedList, id]
+        : args.collapsedList.filter(p => p !== id);
+      args.onChange(next);
+      return;
+    }
+
+    const siblings = args.siblingsOf(nodes, path).map(n => ({
+      id: n.id,
+      childIds: n.childIds,
+    }));
+    const prevOpen: Record<string, boolean> = {};
+    for (const n of nodes) prevOpen[n.id] = !args.collapsedSet.has(n.id);
+    const nextOpen = nextOpenMap(
+      prevOpen,
+      { id: target.id, childIds: target.childIds },
+      siblings,
+      opts,
+    );
+    const known = new Set(nodes.map(n => n.id));
+    if (args.userExpanded) {
+      const expanded = args.userExpanded.current;
+      for (const n of nodes) {
+        if (nextOpen[n.id]) expanded.add(n.id);
+        else expanded.delete(n.id);
+      }
+    }
+    const nextCollapsed = [
+      ...nodes.filter(n => nextOpen[n.id] === false).map(n => n.id),
+      ...args.collapsedList.filter(p => !known.has(p)),
+    ];
+    args.onChange(nextCollapsed);
+  }, []);
+
+  const pinBodyGroupHeader = useCallback((id: string) => {
+    const el = parentRef.current;
+    const flat = virtualFlatRowsRef.current;
+    const vz = virtualizerRef.current;
+    const idx = flat?.findIndex(
+      r => r.kind === 'group' && serializeGroupPath(r.path) === id,
+    ) ?? -1;
+    if (!el || !vz || idx < 0) return;
+    const start = vz.measurementsCache[idx]?.start
+      ?? vz.getOffsetForIndex(idx, 'start')?.[0]
+      ?? idx * rowHeightRef.current;
+    const blockTop = expandPinLiveEdgeRef.current === 'bottom'
+      ? expandPinOppositeSpacerRef.current
+      : 0;
+    expandGroupPinRef.current = {
+      pathId: id,
+      viewOffset: blockTop + start - el.scrollTop,
+    };
+  }, []);
+
+  /**
+   * Body group Expand/Shrink — show/hide telegrams for one group only
+   * (accordion: at most one body group expanded). Instant (no per-frame
+   * virtualizer resize) so the list stays responsive.
+   */
+  const foldBodyGroupPath = useCallback((path: string[], e: React.MouseEvent) => {
+    if (!onGroupCollapsedChange) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const id = serializeGroupPath(path);
+    const wasOpen = !bodyCollapsedForView.has(id);
+    const allIds = bodyFoldNodes.map(n => n.id);
+    pinBodyGroupHeader(id);
+    if (wasOpen) {
+      userExpandedBodyGroupsRef.current = new Set();
+      onGroupCollapsedChange(allIds);
+      return;
+    }
+    userExpandedBodyGroupsRef.current = new Set([id]);
+    onGroupCollapsedChange(allIds.filter(n => n !== id));
+  }, [onGroupCollapsedChange, bodyCollapsedForView, bodyFoldNodes, pinBodyGroupHeader]);
+
+  /** Accordion seed: expand at most one body group (default = first fold node). */
+  const seedBodyGroupAccordion = useCallback((
+    depth: number,
+    sortForSeed?: SortConfig,
+    preferExpandedId?: string | null,
+  ) => {
+    if (!onGroupCollapsedChange || depth <= 0) return;
+    const cfg = sortForSeed ?? groupingSortConfig;
+    const nodes = (
+      !sortForSeed && depth === groupDepth && bodyFoldNodes.length > 0
+        ? bodyFoldNodes
+        : listAllGroupFoldNodes(telegramRows, cfg, depth)
+    );
+    // Force default accordion (ignore prior collapsed — may be another column’s ids).
+    const next = accordionCollapsedIds(nodes, [], preferExpandedId);
+    const allIds = nodes.map(n => n.id);
+    const expandedId = allIds.find(id => !next.includes(id)) ?? null;
+    userExpandedBodyGroupsRef.current = expandedId ? new Set([expandedId]) : new Set();
+    onGroupCollapsedChange(next);
+  }, [onGroupCollapsedChange, telegramRows, groupingSortConfig, groupDepth, bodyFoldNodes]);
+
+  /** Band tree chevron — fold gestures stay in the pins∪Focus forest. */
+  const foldBandGroupPath = useCallback((path: string[], e: React.MouseEvent) => {
+    if (!onBandCollapsedChange) return;
+    applyTreeFold(path, e, {
+      collapsedSet: bandCollapsedSet,
+      collapsedList: bandCollapsedList,
+      nodes: bandFoldNodes,
+      siblingsOf: (nodes, p) => bandGroupFoldSiblings(nodes, p, bandRootPaths),
+      onChange: onBandCollapsedChange,
+    });
+  }, [
+    applyTreeFold, onBandCollapsedChange, bandCollapsedSet, bandCollapsedList,
+    bandFoldNodes, bandRootPaths,
+  ]);
+
+  /** Per `@col` band row: line order / facets local to that cell only. */
+  const [bandCellChrome, setBandCellChrome] = useState<Record<string, BandCellChrome>>({});
+
+  /** Path ids for every body/band group currently in the tree (plus stored colours). */
+  const allGroupColorPathIds = useCallback((): string[] => {
+    const ids = new Set<string>(Object.keys(effectiveGroupPinColors));
+    for (const p of groupPins) ids.add(serializeGroupPath(p));
+    for (const row of groupView.bodyRows) {
+      if (row.kind === 'group') ids.add(serializeGroupPath(row.path));
+    }
+    for (const row of groupView.bandRows) {
+      if (row.kind === 'group') ids.add(serializeGroupPath(row.path));
+    }
+    return [...ids];
+  }, [effectiveGroupPinColors, groupPins, groupView.bodyRows, groupView.bandRows]);
+
+  const cycleGroupPinColor = useCallback((
+    path: string[],
+    gesture: { reset?: boolean; all?: boolean } = {},
+  ) => {
+    const pathIds = gesture.all
+      ? allGroupColorPathIds()
+      : [serializeGroupPath(path)];
+    if (pathIds.length === 0) return;
+    if (gesture.reset) {
+      // First palette colour (index 0), not the path-hash default.
+      const next = { ...effectiveGroupPinColors };
+      for (const id of pathIds) next[id] = 0;
+      rememberGroupPaletteColorIndex(0);
+      setGroupPinColors(next);
+      return;
+    }
+    const next = { ...effectiveGroupPinColors };
+    let lastIdx = 0;
+    for (const id of pathIds) {
+      const cur = groupPaletteColorIndexForPath(id, next[id]);
+      const nextIdx = nextGroupPaletteColorIndex(cur);
+      next[id] = nextIdx;
+      lastIdx = nextIdx;
+    }
+    rememberGroupPaletteColorIndex(lastIdx);
+    setGroupPinColors(next);
+  }, [
+    allGroupColorPathIds,
+    effectiveGroupPinColors,
+    setGroupPinColors,
+  ]);
+
+  const groupColorHex = useCallback((path: string[]) => {
+    const id = serializeGroupPath(path);
+    return MARK_COLOR_PALETTE[groupPaletteColorIndexForPath(id, effectiveGroupPinColors[id])];
+  }, [effectiveGroupPinColors]);
+
+  /**
+   * Group-mode cell-text → pin `@col`/colId/key in the shared band.
+   * Plain: exclusive (replace all pins with this key; second plain on the sole
+   * pin clears). Ctrl/Cmd: collect (additive toggle). Default collapsed.
+   */
+  const createGroupFromCell = useCallback((
+    colId: ColId,
+    key: string,
+    opts?: CreateGroupFromCellOpts,
+  ) => {
+    if (!onGroupPinsChange || !key || !isGroupableColId(colId)) return;
+    const path = colWatchPath(colId, key);
+    const id = serializeGroupPath(path);
+    const exclusive = opts?.exclusive !== false;
+    const currentIds = groupPins.map(serializeGroupPath);
+    const already = currentIds.includes(id);
+    const turnOn = exclusive
+      ? soloExclusiveTurnOn(currentIds, [id])
+      : !already;
+    const nextIds = applyToggleMany(currentIds, [id], turnOn, exclusive);
+    const pathById = new Map(groupPins.map(p => [serializeGroupPath(p), p] as const));
+    pathById.set(id, path);
+    const nextPins = nextIds.map(nid => pathById.get(nid)!).filter(Boolean);
+    onGroupPinsChange(nextPins);
+
+    const removed = currentIds.filter(cid => !nextIds.includes(cid));
+    if (removed.length > 0 || turnOn) {
+      const nextColors = { ...effectiveGroupPinColors };
+      for (const rid of removed) delete nextColors[rid];
+      if (turnOn) {
+        const addressColorHex = colId === 'source'
+          ? activeSourceColors[key]
+          : colId === 'target'
+            ? activeTargetColors[key]
+            : undefined;
+        const colorIdx = resolveNewGroupPaletteColorIndex({
+          colId,
+          addressColorHex,
+          rowMarkIndex: opts?.rowKey
+            ? getMarkColorIndex(markColorsForGroupRef.current, opts.rowKey) ?? null
+            : null,
+        });
+        rememberGroupPaletteColorIndex(colorIdx);
+        nextColors[id] = colorIdx;
+      }
+      setGroupPinColors(nextColors);
+      setBandCellChrome(prev => {
+        let changed = false;
+        const next = { ...prev };
+        for (const rid of removed) {
+          if (rid in next) {
+            delete next[rid];
+            changed = true;
+          }
+        }
+        if (turnOn) {
+          const chrome: BandCellChrome = {};
+          if (isLineOrderCol(colId)) {
+            chrome.lineOrder = opts?.slot === 'secondary' ? 'swapped' : 'natural';
+          }
+          if (opts?.timeFacets) chrome.timeFacets = opts.timeFacets;
+          if (opts?.valueFacets) chrome.valueFacets = opts.valueFacets;
+          if (Object.keys(chrome).length > 0) {
+            next[id] = chrome;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+
+    if (turnOn && onBandCollapsedChange && !bandCollapsedSet.has(id)) {
+      onBandCollapsedChange([...bandCollapsedList, id]);
+    }
+    if (!turnOn && onBandCollapsedChange && bandCollapsedSet.has(id)) {
+      onBandCollapsedChange(bandCollapsedList.filter(cid => cid !== id));
+    }
+  }, [
+    onGroupPinsChange, groupPins,
+    onBandCollapsedChange, bandCollapsedSet, bandCollapsedList,
+    setGroupPinColors, effectiveGroupPinColors,
+    activeSourceColors, activeTargetColors,
+  ]);
+
+  /** Leave group view. The user's sort is left as it is. */
+  const exitGroupMode = useCallback(() => {
+    if (groupDepth <= 0 || !onGroupDepthChange) return;
+    userExpandedBodyGroupsRef.current = new Set();
+    lastBandFocusPathRef.current = null;
+    onGroupCollapsedChange?.([]);
+    setLocalGroupKey(null);
+    onGroupKeyChange?.(null);
+    onGroupDepthChange(0);
+  }, [groupDepth, onGroupDepthChange, onGroupCollapsedChange, onGroupKeyChange]);
+
+  /** Enter group view — depth 1, key column is implicit sort level 1. */
+  const enterGroupMode = useCallback((sortForSeed?: SortConfig) => {
+    if (!onGroupDepthChange || groupDepth > 0) return;
+    exitDeltaSort();
+    anchorRef.current = null;
+    onGroupDepthChange(1);
+    seedBodyGroupAccordion(1, sortForSeed);
+  }, [
+    onGroupDepthChange, groupDepth,
+    exitDeltaSort, seedBodyGroupAccordion,
+  ]);
+
+  /**
+   * Header L2 Layers (trailing): only one column can be the active grouping power.
+   * Click active → exit; click another → that column becomes the group key.
+   * Sort levels are not rewritten. The key stays implicit sort level 1.
+   */
+  const activateGroupByColumn = useCallback((colId: string) => {
+    if (!onGroupDepthChange || !isGroupableColId(colId)) return;
+    const col = COLUMNS.find(c => c.id === colId);
+    const sortKey = col?.sortKey;
+    if (!sortKey) return;
+    const isActive = groupDepth > 0 && activeGroupKey === sortKey;
+    if (isActive) {
+      exitGroupMode();
+      return;
+    }
+    exitDeltaSort();
+    setLocalGroupKey(sortKey);
+    onGroupKeyChange?.(sortKey);
+    const seedConfig = promoteGroupKeyPrimary(sortConfig, sortKey);
+    if (groupDepth > 0) {
+      seedBodyGroupAccordion(groupDepth, seedConfig);
+      return;
+    }
+    enterGroupMode(seedConfig);
+  }, [
+    onGroupDepthChange, sortConfig, groupDepth, activeGroupKey, exitGroupMode,
+    exitDeltaSort, onGroupKeyChange, enterGroupMode, seedBodyGroupAccordion,
+  ]);
+
+  // QI open/close owns group-area (pin band) chrome only. Body grouping is the
+  // per-column header Layers control (and the QI Layers power) — Layers must
+  // not open or collapse the above-header pin band.
+  useEffect(() => {
+    if (infoOpen) {
+      if (groupPins.length > 0) setBandOpen(true);
+      return;
+    }
+    setBandOpen(false);
+  }, [infoOpen, groupPins.length]);
 
   // ── Per-side Time-Delta-Context flags (#318, #319) ──────────────────────────
   // − (before) and + (after) are flagged on their own. A side is on for a row
@@ -3041,6 +4360,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   const markColors = markColorIndicesProp ?? internalMarkColors;
   const markColorsRef = useRef(markColors);
   markColorsRef.current = markColors;
+  markColorsForGroupRef.current = markColors;
   const handleRailColorClick = useCallback((e: React.MouseEvent, key: string) => {
     e.stopPropagation();
     const prev = markColorsRef.current;
@@ -3290,8 +4610,11 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   const liveEdge = primarySort?.direction === 'asc' ? 'bottom' : 'top';
 
   // Fill-axis rubber (½ row) as virtualizer padding — pause backlog stays in the
-  // newer-pill only, not in scrollHeight / thumb.
-  const liveFillRubberPx = telegramRows.length > 0 ? FILL_RUBBER_PX : 0;
+  // newer-pill only, not in scrollHeight / thumb. Closed while body grouping
+  // is on (sticky groups + rubber fight; keep the list flush).
+  const liveFillRubberPx = (
+    !groupingSeamActive && telegramRows.length > 0 ? FILL_RUBBER_PX : 0
+  );
 
   // Opposite-edge spacer (DOM sibling): settle pad when the list is shorter than
   // the viewport (keep ≥1 full row) + ½-row rubber overscroll.
@@ -3350,6 +4673,8 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   const pinOutlineTimersRef = useRef(new Set<ReturnType<typeof setTimeout>>());
   /** Last row a jump landed on, so Ctrl-click on Go to time can return to it. */
   const lastGotoKeyRef = useRef<string | null>(null);
+  /** Band TIME goto: retry after mark paint lands the row in the body index. */
+  const pendingBandGotoKeyRef = useRef<string | null>(null);
   const armPinOutlineFlash = (key: string) => {
     if (!key) return;
     const id = ++pinOutlineIdRef.current;
@@ -3381,22 +4706,145 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   // The keys are therefore looked up, not built: a string concatenated per row
   // per update is what a full buffer spends most of a new telegram on.
   const rowKeys = useMemo(() => {
-    if (telegramRows !== rowCache.rows) return buildRowKeys(telegramRows).keys;
-    rowCache.keys ??= buildRowKeys(telegramRows);
-    return rowCache.keys.keys;
-  }, [telegramRows, rowCache]);
+    if (virtualFlatRows) return virtualFlatRows.map(r => r.rowKey);
+    const rows = virtualSourceRows ?? telegramRows;
+    if (rows === telegramRows) {
+      if (telegramRows !== rowCache.rows) return buildRowKeys(telegramRows).keys;
+      rowCache.keys ??= buildRowKeys(telegramRows);
+      return rowCache.keys.keys;
+    }
+    return buildRowKeys(rows).keys;
+  }, [virtualFlatRows, virtualSourceRows, telegramRows, rowCache]);
   // Key handlers outlive the render that built the list. Ctrl+A reads this
   // instead of mapping anchorKey over every row again.
   const rowKeysRef = useRef(rowKeys);
   rowKeysRef.current = rowKeys;
-  const getItemKey = useCallback((index: number) => rowKeys[index], [rowKeys]);
+  /**
+   * Last focused (Ober)gruppe path — band or body. Ctrl+A / Shift-range stay
+   * inside this group; never across groups.
+   */
+  const lastBandFocusPathRef = useRef<string[] | null>(null);
+  const groupSelectCtxRef = useRef({
+    bandTelegrams: bandSourceTelegrams,
+    bodyTelegrams: telegramRows,
+    bodyFlat: virtualFlatRows as readonly FlatListRow[] | null,
+    sortConfig: groupingSortConfig,
+    groupDepth,
+    grouping: groupingSeamActive,
+  });
+  groupSelectCtxRef.current = {
+    bandTelegrams: bandSourceTelegrams,
+    bodyTelegrams: telegramRows,
+    bodyFlat: virtualFlatRows,
+    sortConfig: groupingSortConfig,
+    groupDepth,
+    grouping: groupingSeamActive,
+  };
+  /** All matching telegram keys (Ctrl+A) — band source or full body SP+QF. */
+  const telegramKeysForGroupPath = useCallback((path: readonly string[]) => {
+    const ctx = groupSelectCtxRef.current;
+    const bandScoped = isFocusWatchPath(path) || isColWatchPath(path);
+    const source = bandScoped ? ctx.bandTelegrams : ctx.bodyTelegrams;
+    const depth = Math.max(1, ctx.groupDepth);
+    return telegramsMatchingGroupPath(source, path, ctx.sortConfig, depth).map(anchorKey);
+  }, []);
+  /**
+   * Visible mix/leaf strip of a body (Ober)gruppe in list order — Shift-range
+   * must follow this, not the full buffer sort (mix rows are not contiguous there).
+   */
+  const visibleTelegramKeysForGroupPath = useCallback((path: readonly string[]) => {
+    if (isFocusWatchPath(path) || isColWatchPath(path)) {
+      return telegramKeysForGroupPath(path);
+    }
+    const flat = groupSelectCtxRef.current.bodyFlat;
+    if (!flat?.length) return telegramKeysForGroupPath(path);
+    const pathId = serializeGroupPath(path);
+    const keys: string[] = [];
+    const seen = new Set<string>();
+    for (const row of flat) {
+      if (row.kind !== 'telegram') continue;
+      if (serializeGroupPath(row.path) !== pathId) continue;
+      const k = anchorKey(row.telegram);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      keys.push(k);
+    }
+    return keys;
+  }, [telegramKeysForGroupPath]);
+  const getItemKey = useCallback((index: number) => rowKeys[index] ?? index, [rowKeys]);
+  const bodyRowCount = virtualFlatRows
+    ? virtualFlatRows.length
+    : (virtualSourceRows ?? telegramRows).length;
+
+  // Virtualizer indices are FlatListRow slots when grouping is on — never
+  // telegramRows indices (leaf windows make the body shorter than the buffer).
+  const virtualIndexByAnchorKey = useMemo(() => {
+    const map = new Map<string, number>();
+    if (virtualFlatRows) {
+      for (let i = 0; i < virtualFlatRows.length; i++) {
+        const row = virtualFlatRows[i];
+        if (row.kind !== 'telegram') continue;
+        const key = anchorKey(row.telegram);
+        if (!map.has(key)) map.set(key, i);
+      }
+      return map;
+    }
+    const rows = virtualSourceRows ?? telegramRows;
+    for (let i = 0; i < rows.length; i++) map.set(anchorKey(rows[i]), i);
+    return map;
+  }, [virtualFlatRows, virtualSourceRows, telegramRows]);
+
+  const virtualIndexForKey = useCallback(
+    (key: string | null | undefined) => (key ? (virtualIndexByAnchorKey.get(key) ?? -1) : -1),
+    [virtualIndexByAnchorKey],
+  );
+
+  // O(1) join from flat group telegrams back to TelegramRow (delta fields).
+  const telegramRowByIdentity = useMemo(() => {
+    const map = new Map<string, TelegramRow>();
+    for (const t of telegramRows) map.set(telegramGroupIdentity(t), t);
+    return map;
+  }, [telegramRows]);
+
+  /**
+   * Band group Δt — header always to the next-newest member (even if collapsed);
+   * leaves to previous/next within the visible group window.
+   */
+  const bandGroupDeltaByIdentity = useMemo(
+    () => buildBandGroupDeltaByIdentity(
+      groupView.bandRows,
+      timeSortDirection ?? 'desc',
+      bandSourceTelegrams,
+      groupingSortConfig,
+      groupDepth,
+    ),
+    [groupView.bandRows, timeSortDirection, bandSourceTelegrams, groupingSortConfig, groupDepth],
+  );
+
+  const telegramAtVirtualIndex = useCallback((index: number): TelegramRow | undefined => {
+    if (virtualFlatRows) {
+      const row = virtualFlatRows[index];
+      if (!row || row.kind !== 'telegram') return undefined;
+      const id = telegramGroupIdentity(row.telegram);
+      const fromList = telegramRowByIdentity.get(id);
+      if (fromList) return fromList;
+      const base = groupView.rowByIdentity.get(id) ?? row.telegram;
+      return { ...base, deltaMs: null, deltaStr: null, deltaNextStr: null } as TelegramRow;
+    }
+    return (virtualSourceRows ?? telegramRows)[index];
+  }, [virtualFlatRows, virtualSourceRows, telegramRows, telegramRowByIdentity, groupView.rowByIdentity]);
 
   // Typical measured row height. Rows not measured yet are laid out with it and
   // the pause backlog is converted to px with it, so a backlog row takes the
   // same room before and after it is merged: nothing below it moves when it is
   // measured, and the scrollbar thumb stays where it is.
   const rowHeightRef = useRef(ROW_ESTIMATE);
-  const estimateRowSize = useCallback(() => rowHeightRef.current, []);
+  const estimateRowSize = useCallback((index: number) => {
+    // Obergruppe is header-only — zero pitch in the list virtualizer.
+    const flat = virtualFlatRows?.[index];
+    if (flat?.kind === 'group' && isBodyAllQfPath(flat.path)) return 0;
+    return rowHeightRef.current;
+  }, [virtualFlatRows]);
   // Last scrollTop this component has seen or written. The difference to the
   // next scroll event is what the user (or the browser's own scroll animation)
   // moved — our writes and the virtualizer's are already accounted for.
@@ -3428,7 +4876,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   // TanStack Virtual returns functions the React compiler cannot memoize.
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtualizer = useVirtualizer({
-    count: telegramRows.length,
+    count: bodyRowCount,
     getScrollElement: () => parentRef.current,
     estimateSize: estimateRowSize,
     overscan: 10,
@@ -3441,6 +4889,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   // Adopt the measured height of the rows on screen as the typical one, but
   // only while they agree: in a list of mixed heights the estimate must not
   // flip with every scroll (each flip would re-lay-out all unmeasured rows).
+  // Group + TG rows share ROW_SHELL_H, so either kind may teach the estimate.
   useLayoutEffect(() => {
     const sizes: number[] = [];
     for (const item of virtualizer.getVirtualItems()) {
@@ -3463,7 +4912,9 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     viewportHeight > 0 && contentWithFill < viewportHeight
       ? Math.max(0, viewportHeight - ROW_ESTIMATE)
       : 0;
-  const oppositeRubberPx = telegramRows.length > 0 ? FILL_RUBBER_PX : 0;
+  const oppositeRubberPx = (
+    !groupingSeamActive && telegramRows.length > 0 ? FILL_RUBBER_PX : 0
+  );
   const liveOppositeSpacerPx = oppositeSettlePadPx + oppositeRubberPx;
   const liveGeomRef = useRef<ScrollGeom>({
     fillRubberPx: liveFillRubberPx,
@@ -3481,6 +4932,64 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   const [stickyOppositeSpacerPx, setStickyOppositeSpacerPx] = useState(0);
   const oppositeSpacerPx =
     frozenGeom?.oppositeSpacerPx ?? (Math.max(liveOppositeSpacerPx, stickyOppositeSpacerPx) + packOppPx);
+
+  // Obergruppe is header-only — Untergruppen stick at the list edge (inset 0).
+  const expandedStickInsetPx = 0;
+  const expandedScrollChrome = (!virtualFlatRows || !expandedBodyGroup)
+    ? null
+    : buildExpandedBodyGroupScrollChrome({
+      port: parentRef.current,
+      liveEdge,
+      oppositeSpacerPx,
+      fillRubberPx,
+      stickAtBottom: groupStickAtBottom,
+      stickInsetPx: expandedStickInsetPx,
+      expandedIdx: expandedBodyGroup.index,
+      expandedPathId: serializeGroupPath(expandedBodyGroup.row.path),
+      flatRows: virtualFlatRows,
+      rowHeight: rowHeightRef.current,
+      virtTotalSize: liveVirtTotalPx,
+      rowStart: (idx) => (
+        virtualizer.measurementsCache[idx]?.start
+        ?? virtualizer.getOffsetForIndex(idx, 'start')?.[0]
+        ?? null
+      ),
+      rowSize: (idx) => (
+        virtualizer.measurementsCache[idx]?.size ?? rowHeightRef.current
+      ),
+    });
+  const expandedGroupStickyHold = expandedScrollChrome?.held ?? false;
+  const expandedHeaderSizeLive = expandedBodyGroup
+    ? (virtualizer.measurementsCache[expandedBodyGroup.index]?.size
+      ?? rowHeightRef.current)
+    : 0;
+  const expandedStartLive = expandedBodyGroup != null
+    ? (virtualizer.measurementsCache[expandedBodyGroup.index]?.start
+      ?? virtualizer.getOffsetForIndex(expandedBodyGroup.index, 'start')?.[0]
+      ?? null)
+    : null;
+  const viewTopLive = parentRef.current
+    ? parentRef.current.scrollTop - (liveEdge === 'bottom' ? oppositeSpacerPx : 0)
+    : 0;
+  const stickInsetLive = expandedStickInsetPx;
+  const expandedInFlowAtCloneSlot = expandedStartLive != null
+    && expandedHeaderSizeLive > 0
+    && rowsOverlapVerticalBand(
+      stickInsetLive,
+      stickInsetLive + expandedHeaderSizeLive,
+      expandedStartLive - viewTopLive,
+      expandedStartLive - viewTopLive + expandedHeaderSizeLive,
+    );
+  // Obergruppe chrome is header-only — never clone it into the list.
+  const showExpandedStickyClone = !expandedBodyGroup?.isObergruppe
+    && showExpandedGroupStickyClone(
+      expandedGroupStickyHold,
+      expandedInFlowAtCloneSlot,
+    );
+  const expandedStickyClonePathId = showExpandedStickyClone && expandedBodyGroup
+    ? serializeGroupPath(expandedBodyGroup.row.path)
+    : null;
+
   const rubberBandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rubberBandRafRef = useRef<number | null>(null);
   /** Active rubber-band animation; survives live prepends (no retarget). */
@@ -3611,6 +5120,14 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     matchStripeRef.current = next;
     return parityAt;
   }, [telegramRows, contextKeys]);
+  /** Key-stable zebra for grouped virtualizer indices (not telegramRows indices). */
+  const matchStripeByKey = useMemo(() => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < telegramRows.length; i++) {
+      map.set(anchorKey(telegramRows[i]), matchStripeAt[i] ?? (i % 2));
+    }
+    return map;
+  }, [telegramRows, matchStripeAt]);
 
   // Diff-style overview of the whole buffer, painted under the scrollbar.
   // Zebra is not a wash and is left blank. The stripe walks every visible row,
@@ -3742,6 +5259,33 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   // For callbacks that must not change identity with every render.
   const writeScrollTopRef = useRef(writeScrollTop);
   writeScrollTopRef.current = writeScrollTop;
+  virtualizerRef.current = virtualizer;
+  expandPinLiveEdgeRef.current = liveEdge;
+  expandPinOppositeSpacerRef.current = oppositeSpacerPx;
+
+  // After accordion expand: restore the group header to the captured viewport Y.
+  useLayoutEffect(() => {
+    const pin = expandGroupPinRef.current;
+    if (!pin || !virtualFlatRows) return;
+    const idx = virtualFlatRows.findIndex(
+      r => r.kind === 'group' && serializeGroupPath(r.path) === pin.pathId,
+    );
+    if (idx < 0) {
+      expandGroupPinRef.current = null;
+      return;
+    }
+    const start = virtualizer.measurementsCache[idx]?.start
+      ?? virtualizer.getOffsetForIndex(idx, 'start')?.[0]
+      ?? idx * rowHeightRef.current;
+    const el = parentRef.current;
+    if (!el) return;
+    const blockTop = liveEdge === 'bottom' ? oppositeSpacerPx : 0;
+    const nextTop = blockTop + start - pin.viewOffset;
+    expandGroupPinRef.current = null;
+    if (Math.abs(el.scrollTop - nextTop) > 0.5) {
+      writeScrollTop(nextTop);
+    }
+  }, [virtualFlatRows, expandedBodyGroup?.row.rowKey, liveEdge, oppositeSpacerPx, virtualizer, writeScrollTop]);
 
   const rowOffset = (key: string): number | null => {
     const el = parentRef.current;
@@ -4036,6 +5580,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   ) => {
     const el = parentRef.current;
     if (!el) return;
+    if (groupingSeamActive) return;
     // Opposite rubber always runs to completion, including during pause flush.
     if (
       side !== 'opposite'
@@ -4124,6 +5669,8 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   const scheduleRubberBand = () => {
     // Do not fight a held scrollbar thumb — rubber runs on pointerup instead.
     if (scrollbarHeldRef.current) return;
+    // Body grouping keeps rubber spacers closed.
+    if (groupingSeamActive) return;
     if (fillRubberPx <= 0 && oppositeRubberPx <= 0) return;
     if (rubberBandTimerRef.current != null) clearTimeout(rubberBandTimerRef.current);
     rubberBandTimerRef.current = setTimeout(() => {
@@ -4143,6 +5690,33 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     if (owedRafRef.current != null) cancelAnimationFrame(owedRafRef.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Grouping on ↔ off: Gummiband spacers stay closed (zero while grouped; on
+  // exit snap to the settled live edge so reopened pads are not overscrolled).
+  const wasGroupingSeamRef = useRef(groupingSeamActive);
+  useLayoutEffect(() => {
+    const wasGrouped = wasGroupingSeamRef.current;
+    wasGroupingSeamRef.current = groupingSeamActive;
+    if (groupingSeamActive) {
+      cancelRubberBand();
+      setFrozenGeom(null);
+      setStickyOppositeSpacerPx(0);
+      const el = parentRef.current;
+      if (!el) return;
+      const settled = liveEdge === 'top'
+        ? 0
+        : Math.max(0, el.scrollHeight - el.clientHeight);
+      if (Math.abs(el.scrollTop - settled) > 0.5) writeScrollTop(settled);
+      return;
+    }
+    if (!wasGrouped) return;
+    // Left group mode: rubber pads are back — settle flush (spacers closed).
+    cancelRubberBand();
+    setFrozenGeom(null);
+    setStickyOppositeSpacerPx(0);
+    writeScrollTop(settledEdgeScrollTop());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groupingSeamActive, fillRubberPx, liveEdge]);
 
   // Newest live-edge row fully inside the scrollport. Empty list → false.
   // When layout boxes are unreliable (jsdom), fall back to checkAtEdge().
@@ -4523,16 +6097,20 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   };
 
   /**
-   * Pause live-follow while at the live edge: send-popover open/restore, and
-   * mousedown anywhere in the table (TimeBrush-style auto-pause). Mirrors an
-   * edge click (#266) without replacing the pause/scroll rubber-band path.
+   * Pause live-follow: send-popover open/restore, and mousedown anywhere in the
+   * table (TimeBrush-style auto-pause). Parent can turn follow on without the
+   * local edge latch (status-pill Alt / jumpToLiveResume), so also honor
+   * `listFollow` — not only `atEdgeRef`.
    */
   const pauseLiveFollowAtEdge = useCallback(() => {
-    if (!atEdgeRef.current) return;
+    // Already unfollowed locally (scroll-away or prior mousedown); parent may
+    // still report follow until the next render / in tests that never flip it.
+    if (detachedFromEdgeRef.current && !atEdgeRef.current) return;
+    if (!atEdgeRef.current && !(listFollow ?? false)) return;
     atEdgeRef.current = false;
     detachedFromEdgeRef.current = true;
     onListFollowChange?.(false);
-  }, [onListFollowChange]);
+  }, [onListFollowChange, listFollow]);
   const pauseLiveFollowForSend = pauseLiveFollowAtEdge;
 
   /** Snapshot for send-popover "restore list position" (anchor key + viewport offset). */
@@ -4547,14 +6125,14 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     const items = virtualizer.getVirtualItems();
     const first = items[0];
     if (first == null) return { scrollTop, key: null, offset: 0 };
-    const t = telegramRows[first.index];
+    const t = telegramAtVirtualIndex(first.index);
     if (!t) return { scrollTop, key: null, offset: 0 };
     const key = anchorKey(t);
     const offset = rowOffset(key) ?? (first.start - scrollTop);
     anchorRef.current = { key, offset };
     reportAnchorKey(key);
     return { scrollTop, key, offset };
-  }, [virtualizer, telegramRows, reportAnchorKey, pauseLiveFollowForSend]);
+  }, [virtualizer, telegramAtVirtualIndex, reportAnchorKey, pauseLiveFollowForSend]);
 
   /** Restore the list to the send-popover open snapshot; pauses live-follow.
    *  Resolves after the offset correction so the popover can re-anchor. */
@@ -4563,7 +6141,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     if (!el) return Promise.resolve();
     pauseLiveFollowForSend();
     if (snap.key) {
-      const idx = telegramRows.findIndex(r => anchorKey(r) === snap.key);
+      const idx = virtualIndexForKey(snap.key);
       if (idx >= 0) {
         markProgrammatic();
         virtualizer.scrollToIndex(idx, { align: 'start' });
@@ -4584,7 +6162,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     }
     writeScrollTopRef.current(snap.scrollTop);
     return Promise.resolve();
-  }, [virtualizer, telegramRows, reportAnchorKey, pauseLiveFollowForSend]);
+  }, [virtualizer, virtualIndexForKey, reportAnchorKey, pauseLiveFollowForSend]);
 
   // Record the row to pin across list updates. `selectedKey` is the row the
   // user is working on; it wins while any part of it is inside the viewport, so
@@ -4647,7 +6225,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     const snap: ViewSnapRow[] = [];
     for (const item of virtualizer.getVirtualItems()) {
       if (item.end <= top || item.start >= bottom) continue;
-      const t = telegramRows[item.index];
+      const t = telegramAtVirtualIndex(item.index);
       if (!t) continue;
       snap.push({
         key: anchorKey(t),
@@ -4705,19 +6283,20 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   const settleDisplayPin = (candidates: PinCandidate[]) => {
     const el = parentRef.current;
     if (!el) return;
-    const rows = telegramRows;
     adoptClampedScroll();
     const rank = new Map(candidates.map((c, i) => [c.key, i]));
     let pick = -1;
     let index = -1;
-    for (let i = 0; i < rows.length && pick !== 0; i++) {
-      const r = rank.get(anchorKey(rows[i]));
-      if (r != null && (pick < 0 || r < pick)) {
+    for (const [key, virtIdx] of virtualIndexByAnchorKey) {
+      const r = rank.get(key);
+      if (r == null) continue;
+      if (pick < 0 || r < pick) {
         pick = r;
-        index = i;
+        index = virtIdx;
       }
+      if (pick === 0) break;
     }
-    const start = index < 0
+    const start = index < 0 || index >= bodyRowCount
       ? null
       : virtualizer.measurementsCache[index]?.start
         ?? virtualizer.getOffsetForIndex(index, 'start')?.[0]
@@ -4756,7 +6335,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     const shown = past ? null : rowOffset(chosen.key);
     anchorRef.current = { key: chosen.key, offset: shown ?? chosen.offset };
     anchorRedrawRef.current = shown == null ? chosen.key : null;
-    anchorRowsRef.current = rows;
+    anchorRowsRef.current = telegramRows;
     reportAnchorKey(chosen.key);
     captureRetriesRef.current = 0;
     stickyPinKeyRef.current = chosen.key;
@@ -5316,7 +6895,23 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
         setLastSelected(null);
       },
       selectAll: () => {
-        const keys = rowKeysRef.current.slice();
+        const groupPath = lastBandFocusPathRef.current;
+        const ctx = groupSelectCtxRef.current;
+        let keys: string[];
+        if (groupPath) {
+          // Band or body (Ober)gruppe — never the whole list across groups.
+          const bandScoped = isFocusWatchPath(groupPath) || isColWatchPath(groupPath);
+          const source = bandScoped ? ctx.bandTelegrams : ctx.bodyTelegrams;
+          const depth = Math.max(1, ctx.groupDepth);
+          keys = telegramsMatchingGroupPath(
+            source, groupPath, ctx.sortConfig, depth,
+          ).map(t => anchorKey(t));
+        } else if (ctx.grouping) {
+          // Grouping on but no focused group yet — do not select across groups.
+          keys = [];
+        } else {
+          keys = rowKeysRef.current.slice();
+        }
         setMouseKeysList(keys);
         if (keys.length === 0) {
           setLastSelected(null);
@@ -5333,16 +6928,49 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     index: number,
     { additive, range }: { additive: boolean; range: boolean },
   ) => {
-    // Plain and Ctrl clicks never read the order. Only a Shift range does,
-    // and that order is the cached key list.
-    const nextKeys = nextListSelection(
-      range ? rowKeys : EMPTY_ROW_KEYS,
-      mouseKeysList,
-      lastSelected,
-      key,
-      index,
-      { additive, range },
+    const groupPath = lastBandFocusPathRef.current;
+    const ctx = groupSelectCtxRef.current;
+    const scopeToGroup = !!groupPath && (
+      ctx.grouping || isFocusWatchPath(groupPath) || isColWatchPath(groupPath)
     );
+
+    let nextKeys: string[];
+    if (scopeToGroup && groupPath) {
+      // Shift-range follows the visible mix/leaf strip of this (Ober)gruppe.
+      // Plain/Ctrl stay within full group membership (never across groups).
+      const memberOrder = telegramKeysForGroupPath(groupPath);
+      const visibleOrder = visibleTelegramKeysForGroupPath(groupPath);
+      const rangeOrder = visibleOrder.length > 0 ? visibleOrder : memberOrder;
+      const scopeOrder = range ? rangeOrder : memberOrder;
+      const scopeSet = new Set(scopeOrder);
+      if (!scopeSet.has(key)) {
+        nextKeys = [key];
+      } else {
+        let gesture = { additive, range };
+        if ((additive || range) && lastSelected && !scopeSet.has(lastSelected)) {
+          gesture = { additive: false, range: false };
+        }
+        const scopedSelected = mouseKeysList.filter(k => scopeSet.has(k));
+        nextKeys = nextListSelection(
+          gesture.range ? scopeOrder : EMPTY_ROW_KEYS,
+          scopedSelected,
+          lastSelected,
+          key,
+          scopeOrder.indexOf(key),
+          gesture,
+        ).filter(k => scopeSet.has(k));
+      }
+    } else {
+      // Flat list: plain/Ctrl ignore order; Shift uses full key list.
+      nextKeys = nextListSelection(
+        range ? rowKeys : EMPTY_ROW_KEYS,
+        mouseKeysList,
+        lastSelected,
+        key,
+        index,
+        { additive, range },
+      );
+    }
     setMouseKeysList(nextKeys);
     setLastSelected(key);
     // Not yet in selectedKeyRef — that follows the state update above.
@@ -5403,26 +7031,56 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     scrollToEdge();
   };
 
+  // Status-pill modifier catch-up: parent already mixed the buffer (and maybe
+  // resumed). Land the viewport on the newest telegram; only Alt enables follow.
+  const liveCatchUpHandledRef = useRef(0);
+  useEffect(() => {
+    if (!liveCatchUpRequest || liveCatchUpRequest === liveCatchUpHandledRef.current) return;
+    liveCatchUpHandledRef.current = liveCatchUpRequest;
+    if (liveCatchUpGoLive) {
+      jumpToLive(true, false);
+      return;
+    }
+    // Stay unfollowed: scroll to the newest edge without enableLiveFollow.
+    flushPinRef.current = false;
+    cancelFeed();
+    cancelPackFillAnim();
+    setPackPx('fill', 0);
+    setPackPx('opposite', 0);
+    displaySettleRef.current = null;
+    packSettleScrollRef.current = null;
+    setStickyOppositeSpacerPx(0);
+    if (!listFollow) {
+      detachedFromEdgeRef.current = true;
+      atEdgeRef.current = false;
+    }
+    jumpToLiveRef.current = true;
+    scrollToEdge();
+    // Closures intentionally pinned to the seq bump.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional
+  }, [liveCatchUpRequest]);
+
   // Scrolls to a specific row by index and stops live-following, so the
   // viewed rows stay put while new ones accumulate. Used by "quick goto time"
   // and the quick info bar's click-to-jump metrics (#282, #311). Always flashes
   // the landing row so every jump path (QI chips, marks, external goto) lights up.
-  const gotoIndex = (idx: number) => {
-    if (idx < 0 || idx >= telegramRows.length) return;
-    const targetKey = anchorKey(telegramRows[idx]!);
+  const gotoVirtualIndex = (virtIdx: number, targetKey: string) => {
+    if (virtIdx < 0 || virtIdx >= bodyRowCount) return;
     atEdgeRef.current = false;
     detachedFromEdgeRef.current = true;
     onListFollowChange?.(false);
     // The old anchor is about to leave the rendered window on purpose.
     anchorRef.current = null;
     markProgrammatic();
-    virtualizer.scrollToIndex(idx, { align: 'center' });
+    virtualizer.scrollToIndex(virtIdx, { align: 'center' });
     armPinOutlineFlash(targetKey);
     // Pin the row we land on once the virtualizer has settled the scroll (rows
     // are dynamically measured, so give it two frames before capturing).
     requestAnimationFrame(() => requestAnimationFrame(() => {
-      const idxNow = telegramRows.findIndex(t => anchorKey(t) === targetKey);
-      if (idxNow >= 0) virtualizer.scrollToIndex(idxNow, { align: 'center' });
+      const idxNow = virtualIndexForKey(targetKey);
+      if (idxNow >= 0 && idxNow < bodyRowCount) {
+        virtualizer.scrollToIndex(idxNow, { align: 'center' });
+      }
       // Centering the topmost (or bottommost) row aims into the fill/opposite
       // rubber. Leave that zone before capturing the anchor — otherwise the pin
       // keeps the spacer open after the jump.
@@ -5440,12 +7098,20 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     }));
   };
 
+  const gotoIndex = (idx: number) => {
+    if (idx < 0 || idx >= telegramRows.length) return;
+    const targetKey = anchorKey(telegramRows[idx]!);
+    const virtIdx = virtualIndexForKey(targetKey);
+    if (virtIdx < 0) return;
+    gotoVirtualIndex(virtIdx, targetKey);
+  };
+
   // QI metrics may lag a few hundred ms while live-following; resolve by key
   // against the current list so a click still lands on the intended telegram.
   const gotoInfoKey = (key: string | null | undefined) => {
     if (!key) return;
-    const idx = telegramRows.findIndex(t => anchorKey(t) === key);
-    if (idx >= 0) gotoIndex(idx);
+    const virtIdx = virtualIndexForKey(key);
+    if (virtIdx >= 0) gotoVirtualIndex(virtIdx, key);
   };
 
   // Jump between pill rows (#442) — rail marks ∪ selection — in display order,
@@ -5454,9 +7120,12 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   const markedIndices = useMemo(() => {
     if (pillKeySet.size === 0) return [];
     const out: number[] = [];
-    telegramRows.forEach((r, i) => { if (pillKeySet.has(anchorKey(r))) out.push(i); });
+    for (const [key, virtIdx] of virtualIndexByAnchorKey) {
+      if (pillKeySet.has(key)) out.push(virtIdx);
+    }
+    out.sort((a, b) => a - b);
     return out;
-  }, [telegramRows, pillKeySet]);
+  }, [virtualIndexByAnchorKey, pillKeySet]);
 
   const viewportCenterIndex = () => {
     const el = parentRef.current;
@@ -5469,12 +7138,14 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   const jumpToMark = (dir: 1 | -1) => {
     if (markedIndices.length === 0) return;
     const cursor = markCursorRef.current;
-    const cursorIdx = cursor ? telegramRows.findIndex(r => anchorKey(r) === cursor) : -1;
+    const cursorIdx = cursor ? virtualIndexForKey(cursor) : -1;
     const from = cursorIdx !== -1 ? cursorIdx : viewportCenterIndex();
     const target = adjacentMark(markedIndices, from, dir);
-    const key = anchorKey(telegramRows[target]);
+    const t = telegramAtVirtualIndex(target);
+    if (!t) return;
+    const key = anchorKey(t);
     markCursorRef.current = key;
-    gotoIndex(target);
+    gotoVirtualIndex(target, key);
   };
 
   // An unmarked row is rail-marked and painted with the exclusive goto colour
@@ -5493,6 +7164,32 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
       onMarkColorIndicesChange?.(painted.colors);
     }
   };
+
+  /** Band TG TIME → jump to the same telegram in the list body below. */
+  const gotoBandTelegram = useCallback((telegram: Telegram) => {
+    const key = anchorKey(telegram);
+    lastGotoKeyRef.current = key;
+    paintGoto(key);
+    const virtIdx = virtualIndexForKey(key);
+    if (virtIdx >= 0) {
+      pendingBandGotoKeyRef.current = null;
+      gotoVirtualIndex(virtIdx, key);
+      return;
+    }
+    // QF may still hide the row until a mark force-includes it — retry then.
+    pendingBandGotoKeyRef.current = key;
+  }, [
+    markedKeysList, markColors, onGotoMark, onMarkColorIndicesChange, bodyRowCount,
+  ]);
+
+  useEffect(() => {
+    const key = pendingBandGotoKeyRef.current;
+    if (!key) return;
+    const virtIdx = virtualIndexForKey(key);
+    if (virtIdx < 0) return;
+    pendingBandGotoKeyRef.current = null;
+    gotoVirtualIndex(virtIdx, key);
+  }, [telegramRows, markedSet, bodyRowCount]);
 
   // "Quick goto time" (#282): the telegram next to the time against the time
   // sort, then the same jump as a telegram goto. The info bar's jumps use
@@ -5527,9 +7224,9 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   const jumpToLastGoto = () => {
     const key = lastGotoKeyRef.current;
     if (!key) return;
-    const idx = telegramRows.findIndex(t => anchorKey(t) === key);
-    if (idx === -1) return;
-    gotoIndex(idx);
+    const virtIdx = virtualIndexForKey(key);
+    if (virtIdx < 0) return;
+    gotoVirtualIndex(virtIdx, key);
   };
 
   // A requested telegram is not in the list yet: center the nearest row in
@@ -5570,8 +7267,8 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
       // unchanged list with a missing anchor is the user having jumped away.
       const rowsChanged = anchorRowsRef.current !== telegramRows;
       const inserted = rowsChanged || !userScrolling();
-      const idx = inserted ? telegramRows.findIndex(r => anchorKey(r) === anchor.key) : -1;
-      if (idx === -1) {
+      const idx = inserted ? virtualIndexForKey(anchor.key) : -1;
+      if (idx === -1 || idx >= bodyRowCount) {
         captureAnchor();
         return;
       }
@@ -5627,9 +7324,11 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   // checkAtEdge() always reads "at edge" here first and clobbers a restored
   // anchor (e.g. a cross-panel goto, #308) before it ever gets applied.
   const sortEffectMounted = useRef(false);
+  const prevGroupDepthRef = useRef(groupDepth);
   useEffect(() => {
     if (!sortEffectMounted.current) {
       sortEffectMounted.current = true;
+      prevGroupDepthRef.current = groupDepth;
       // Undo the flag on cleanup so StrictMode's dev-only double-invoke
       // (mount → cleanup → mount) still skips on both simulated mounts,
       // instead of treating the second one as a real sortConfig change.
@@ -5643,8 +7342,14 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
       atEdgeRef.current = atEdge;
       onListFollowChange?.(atEdge);
     }
+    // Fresh grouping or group-key change: accordion — first group expanded.
+    if (groupDepth > 0 && onGroupCollapsedChange) {
+      seedBodyGroupAccordion(groupDepth);
+    }
+    if (groupDepth === 0) userExpandedBodyGroupsRef.current = new Set();
+    prevGroupDepthRef.current = groupDepth;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sortConfig]);
+  }, [groupingSortConfig, groupDepth]);
 
   // Restore scroll position/anchor on mount (#203, #341).
   // Declared above the restore effect: a pending jump must not snap to the edge.
@@ -5662,8 +7367,8 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
 
     /** Scroll a known row to `wantOffset` px from the scrollport top (send-popover path). */
     const restoreKeyAtOffset = (key: string, wantOffset: number) => {
-      const idx = telegramRows.findIndex(t => anchorKey(t) === key);
-      if (idx === -1) return false;
+      const idx = virtualIndexForKey(key);
+      if (idx === -1 || idx >= bodyRowCount) return false;
       markProgrammatic();
       virtualizer.scrollToIndex(idx, { align: 'start' });
       requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -5731,7 +7436,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     // The parent already rail-marked this jump. Writing again would race it.
     if (!onGotoMark) paintGoto(key);
     if (telegramRows.length === 0) return;
-    const idx = telegramRows.findIndex(t => anchorKey(t) === key);
+    const idx = virtualIndexForKey(key);
     if (idx === -1) {
       // Parent may still be rail-marking / force-including the row.
       if (!markedSet.has(key)) return;
@@ -5744,7 +7449,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
       return;
     }
     appliedGotoId.current = gotoRequest.id;
-    gotoIndex(idx);
+    gotoVirtualIndex(idx, key);
     // gotoIndex/gotoTime close over the rows of this render; appliedGotoId
     // keeps a later row update from jumping again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -5763,7 +7468,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   const prevRowsPxRef = useRef(0);
   const rowsBlockPx = () => {
     const cache = virtualizer.measurementsCache;
-    const count = Math.min(cache.length, telegramRows.length);
+    const count = Math.min(cache.length, bodyRowCount);
     return count > 0 ? cache[count - 1].end - cache[0].start : 0;
   };
   const pinFlushViewport = () => {
@@ -5784,7 +7489,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     if (!el) return;
     atEdgeRef.current = false;
     const cache = virtualizer.measurementsCache;
-    const count = Math.min(cache.length, telegramRows.length);
+    const count = Math.min(cache.length, bodyRowCount);
     let shift = 0;
     if (liveEdge === 'top') {
       // Rows went in above everything that was there.
@@ -6203,6 +7908,15 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
       railWidthPx,
     });
   }, [visibleCols, freezeBoundaryId, widthFor]);
+  /**
+   * Group headers: never freeze-sticky the Value column. Value is not a
+   * groupable key; pinning it on (sticky) group rows ghosts over viewport
+   * telegram values. Other freeze columns stay so the group key aligns.
+   */
+  const groupFreezeLeftByColId = useMemo(() => {
+    const { value: _drop, ...rest } = freezeLefts.leftPxByColId;
+    return rest;
+  }, [freezeLefts.leftPxByColId]);
   const freezeHSnapOffsets = useMemo(
     () => freezeHorizontalSnapOffsetsPx({
       visibleColIds: visibleCols.map(c => c.id),
@@ -6609,25 +8323,256 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
     };
   });
 
-  // Multi-level sort indicator (#311): the chevron shows this column's own
-  // direction; a small numbered badge additionally marks its position in the
-  // hierarchy once more than one level is active (ctrl/cmd-click adds levels).
-  const renderSortArrow = (key: SortKey) => {
-    const idx = sortConfig.findIndex(l => l.key === key);
+  // Display-only sort-level number (sibling of the sort-header button — never
+  // nested). While grouping, the group-key primary is implicit and omitted
+  // from badge numbering. Sole TIME (after that omission) shows no badge.
+  const renderSortLevelBadge = (key: SortKey) => {
+    const implicitGroupKey = activeGroupKey;
+    if (implicitGroupKey && key === implicitGroupKey) return null;
+    const visual = implicitGroupKey
+      ? sortConfig.filter(l => l.key !== implicitGroupKey)
+      : sortConfig;
+    const idx = visual.findIndex(l => l.key === key);
     if (idx === -1) return null;
-    const icon = sortConfig[idx].direction === 'asc' ? <ChevronUp size={14} /> : <ChevronDown size={14} />;
-    if (sortConfig.length <= 1) return icon;
+    const primaryIsTime = visual[0]?.key === 'timestamp';
+    if (visual.length < 2 && primaryIsTime) return null;
+    if (visual.length < 2 && key === 'timestamp') return null;
+    const level1 = idx + 1;
     return (
-      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.15rem' }}>
-        {icon}
-        <span
-          title={`Sort level ${idx + 1} of ${sortConfig.length}`}
+      <span
+        className="tt-sort-level-badge"
+        title={visual.length > 1
+          ? `Sort level ${level1} of ${visual.length}`
+          : `Sort level ${level1}`}
+        style={{
+          fontSize: '0.6rem',
+          fontWeight: 700,
+          minWidth: '1rem',
+          textAlign: 'center',
+          padding: '0 0.2rem',
+          borderRadius: '3px',
+          border: '1px solid transparent',
+          background: 'var(--bg-tag)',
+          color: 'var(--text-dim)',
+          userSelect: 'none',
+        }}
+      >
+        {level1}
+      </span>
+    );
+  };
+
+  /**
+   * Single-stage body grouping toggle — right side of each groupable column’s
+   * header L2 (subgroup badge hangs left of the icon). Only the leading
+   * groupable sort column can be active (filled); others stay dimmed.
+   * TIME / Δt / Value: no control.
+   */
+  const leadingGroupableColId = (() => {
+    if (!activeGroupKey) return null;
+    const col = COLUMNS.find(c => c.sortKey === activeGroupKey);
+    return col?.id ?? null;
+  })();
+
+  /** Distinct Untergruppen under the active grouping key (body SP+QF). */
+  const activeGroupSubgroupCount = useMemo(() => {
+    if (groupDepth <= 0) return 0;
+    return listRootGroupPaths(telegramRows, groupingSortConfig, groupDepth).length;
+  }, [telegramRows, groupingSortConfig, groupDepth]);
+
+  const renderColumnGroupingPower = (colId: string) => {
+    if (!onGroupDepthChange || !isGroupableColId(colId)) return null;
+    const active = groupingSeamActive && leadingGroupableColId === colId;
+    const colLabel = COLUMNS.find(c => c.id === colId)?.label ?? colId;
+    // Icon alone is in-flow (L2 right); subgroup badge hangs left so it stays
+    // inside the column when the control sits on the trailing edge.
+    return (
+      <span style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', flexShrink: 0 }}>
+        <button
+          type="button"
+          data-tt-header-grouping-power=""
+          data-power={active ? 'on' : 'off'}
+          aria-pressed={active}
+          aria-label={active
+            ? `Turn off grouping by ${colLabel}`
+            : `Group the telegram list by ${colLabel}`}
+          title={active
+            ? `Turn off grouping by ${colLabel}`
+            : deltaSortActive
+              ? `Group by ${colLabel} (exits Δt sort)`
+              : `Group the telegram list by ${colLabel}`}
+          onClick={e => {
+            e.stopPropagation();
+            activateGroupByColumn(colId);
+          }}
           style={{
-            fontSize: '0.6rem', fontWeight: 700, minWidth: '1rem', textAlign: 'center',
-            padding: '0 0.2rem', borderRadius: '3px', background: 'var(--bg-tag)', color: 'var(--text-dim)',
+            // Same footprint as L3 CategoryPowerToggle (icon 11 + 0.15rem pad).
+            ...categoryPowerStyle(active, active),
+            justifyContent: 'center',
+            opacity: active ? 1 : 0.55,
+            transition: 'background 0.15s, border-color 0.15s, color 0.15s, opacity 0.15s',
           }}
         >
-          {idx + 1}
+          <Layers size={11} strokeWidth={2.5} aria-hidden />
+        </button>
+        {active && activeGroupSubgroupCount > 1 ? (
+          <span
+            className="tt-group-subgroup-badge"
+            data-tt-group-subgroup-count=""
+            title={`${activeGroupSubgroupCount} subgroup${activeGroupSubgroupCount === 1 ? '' : 's'}`}
+            style={{
+              position: 'absolute',
+              right: '100%',
+              top: '50%',
+              transform: 'translateY(-50%)',
+              marginRight: '0.25rem',
+              // Grey key-count pill (FilterPanel `data-category-selection-count`),
+              // not the blue telegram COUNT_PILL_STYLE.
+              fontSize: '0.75rem',
+              fontWeight: 600,
+              lineHeight: 1,
+              minWidth: '1.75rem',
+              textAlign: 'center',
+              padding: '0.15rem 0.45rem',
+              borderRadius: '999px',
+              flexShrink: 0,
+              boxSizing: 'border-box',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              fontVariantNumeric: 'tabular-nums',
+              color: 'var(--text-dim)',
+              background: 'color-mix(in srgb, currentColor 15%, transparent)',
+              border: '1px solid color-mix(in srgb, currentColor 30%, transparent)',
+              userSelect: 'none',
+              whiteSpace: 'nowrap',
+              pointerEvents: 'none',
+            }}
+          >
+            {activeGroupSubgroupCount}
+          </span>
+        ) : null}
+      </span>
+    );
+  };
+
+  // Focus filter power — identical chrome in header L1 and QI L3.
+  // Icon matches the list ear: List on the fixed Telegram List, Crosshair on
+  // additional (targetable) list views.
+  const focusPowerIsTargetList = columnPrefNamespace != null
+    && columnPrefNamespace !== FIXED_LIST_ID
+    && columnPrefNamespace !== HISTORY_LIST_ID;
+  const renderFocusPowerChrome = (side: 'source' | 'target') => {
+    const isSource = side === 'source';
+    const focusOn = isSource ? sourceFocusOn : targetFocusOn;
+    const focusCount = isSource ? sourceFilterCount : targetFilterCount;
+    const focusEnabled = focusCount > 0;
+    const armed = focusEnabled && !focusOn;
+    const FocusPowerIcon = focusPowerIsTargetList ? Crosshair : List;
+    // Icon alone is in-flow so column centering stays fixed; "focus" hangs to
+    // the right and must not pull the icon off center.
+    return (
+      <span style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
+        <button
+          type="button"
+          aria-pressed={focusOn}
+          disabled={!focusEnabled && !onFocusCategorySelect}
+          aria-label={isSource ? 'Filter list by focused sources' : 'Filter list by focused targets'}
+          data-focus-only={isSource ? 'source' : 'target'}
+          data-power={focusEnabled ? (focusOn ? 'on' : 'armed') : 'off'}
+          onClick={e => {
+            e.stopPropagation();
+            const gesture = toggleGesture(e);
+            if (gesture.kind === 'none') return;
+            // Ctrl-only: clear focused filter addresses (power has no
+            // multi-select to "collect").
+            if (gesture.kind === 'toggle' && !gesture.exclusive && !gesture.navigate) {
+              if (isSource) {
+                onFocusSourceAddressesChange?.([]);
+                setSourceFocusOn(false);
+              } else {
+                onFocusTargetAddressesChange?.([]);
+                setTargetFocusOn(false);
+              }
+              requestDisplayPinRef.current();
+              return;
+            }
+            if (gesture.kind === 'toggle') {
+              if (gesture.navigate) {
+                // Alt / Ctrl-Alt: activate (when armed) + open Focus.
+                if (focusEnabled) {
+                  if (isSource) setSourceFocusOn(true);
+                  else setTargetFocusOn(true);
+                }
+              } else if (focusEnabled) {
+                // Plain: exclusive power toggle.
+                if (isSource) setSourceFocusOn(on => !on);
+                else setTargetFocusOn(on => !on);
+              }
+            }
+            if (gesture.kind === 'navigate' || (gesture.kind === 'toggle' && gesture.navigate)) {
+              onFocusCategorySelect?.(isSource ? 'pa' : 'ga');
+            }
+            requestDisplayPinRef.current();
+          }}
+          title={!focusEnabled
+            ? `Turn on a ${side} filter toggle in the Focus panel to filter the list · Alt-click opens Focus`
+            : isSource
+              ? (focusOn
+                ? `Filtering the list to ${focusCount} source filter toggle${focusCount === 1 ? '' : 's'} — click to show every source · Ctrl-click clears them · Alt-click keeps filtering and opens Focus`
+                : 'Show only sources whose filter toggle is on in the Focus panel · Ctrl-click clears them · Alt-click activates and opens Focus')
+              : (focusOn
+                ? `Filtering the list to ${focusCount} target filter toggle${focusCount === 1 ? '' : 's'} — click to show every target · Ctrl-click clears them · Alt-click keeps filtering and opens Focus`
+                : 'Show only targets whose filter toggle is on in the Focus panel · Ctrl-click clears them · Alt-click activates and opens Focus')}
+          style={{
+            ...categoryPowerStyle(focusOn, focusEnabled),
+            // Armed (can activate): icon + ring clearly accent blue — not the
+            // dim grey-border look of an empty off power.
+            ...(armed
+              ? {
+                  color: 'var(--accent-primary)',
+                  borderColor: 'var(--accent-primary)',
+                }
+              : null),
+            width: 16,
+            height: 16,
+            padding: 0,
+            justifyContent: 'center',
+            boxSizing: 'border-box',
+            userSelect: 'none',
+            cursor: focusEnabled || onFocusCategorySelect ? 'pointer' : 'not-allowed',
+            opacity: focusEnabled ? 1 : 0.4,
+            transition: 'background 0.15s, border-color 0.15s, color 0.15s',
+          }}
+        >
+          <FocusPowerIcon
+            size={10}
+            strokeWidth={armed ? 2.75 : 2.25}
+            aria-hidden
+            style={armed ? { color: 'var(--accent-primary)' } : undefined}
+          />
+        </button>
+        <span
+          onClick={e => {
+            e.stopPropagation();
+            // Plain click only — modifiers belong to the filter toggle.
+            if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+            onFocusCategorySelect?.(isSource ? 'pa' : 'ga');
+          }}
+          title={isSource ? 'Switch the Focus panel to Devices' : 'Switch the Focus panel to Group Addresses'}
+          style={{
+            position: 'absolute',
+            left: '100%',
+            top: '50%',
+            transform: 'translateY(-50%)',
+            marginLeft: '0.4rem',
+            fontWeight: 400, fontSize: '0.68rem', color: 'var(--text-dim)',
+            textTransform: 'none', letterSpacing: 'normal', userSelect: 'none',
+            whiteSpace: 'nowrap',
+            cursor: onFocusCategorySelect ? 'pointer' : 'default',
+          }}
+        >
+          focus
         </span>
       </span>
     );
@@ -6636,22 +8581,25 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   // QI fields: light frame only — bar background stays unchanged.
   // flexShrink: 0 so a tight chrome height cannot compress the frames and
   // clip "Write: 48" / "1 DPT" when filter power toggles the status seam.
+  // Same locked row height as QF fields so the two QI lines stack like QF.
   const infoLineStyle: React.CSSProperties = {
     display: 'inline-flex', alignItems: 'center', gap: '0.35rem',
     width: '100%', minWidth: 0, flexShrink: 0, boxSizing: 'border-box',
+    height: QUICK_FILTER_FIELD_H,
     border: '1px solid var(--border-subtle)',
     borderRadius: '4px',
-    padding: '0.15rem 0.45rem',
+    padding: '0 0.45rem',
     fontSize: '0.72rem', color: 'var(--text-dim)',
     overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
     fontVariantNumeric: 'tabular-nums',
   };
+  // Same column rhythm as QF: pad 0.25rem, gap 0.25rem, two stacked fields.
   const infoColStyle = (colId: ColId): React.CSSProperties => ({
-    padding: `0.35rem var(--tt-cell-pad-x, 0px)`,
+    padding: `0.25rem var(--tt-cell-pad-x, 0px)`,
     display: 'flex',
     flexDirection: 'column',
     justifyContent: 'center',
-    gap: '0.15rem',
+    gap: '0.25rem',
     minWidth: 0,
     height: '100%',
     boxSizing: 'border-box',
@@ -6660,8 +8608,304 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
   });
   // Empty slot keeps the same frame as a filled field.
   const infoBlank = <span style={infoLineStyle} aria-hidden>&nbsp;</span>;
+  const infoPrimary = (line: React.ReactNode) => line;
+  const infoSecondary = (line: React.ReactNode) => line;
   const projectSourceCount = projectLoaded ? (projectSources?.length ?? 0) : null;
   const projectTargetCount = projectLoaded ? (projectTargets?.length ?? 0) : null;
+
+  /** Identical telegram log row for body + shared QI band. */
+  const renderTelegramLogRow = (
+    t: TelegramRow,
+    opts: {
+      listIndex: number;
+      blanked?: string;
+      style?: React.CSSProperties;
+      dataIndex?: number;
+      rowRef?: React.Ref<HTMLDivElement>;
+      band?: boolean;
+      /** Group path when this row is a band leaf — scopes Ctrl+A to the group. */
+      bandPath?: string[];
+      /** Body group path — scopes selection / Ctrl+A to this (Ober)gruppe. */
+      groupPath?: string[];
+      interactiveIndex?: number;
+      /** Last of newest-N: fold Untergruppen under this parent path. */
+      subgroupFoldParentPath?: string[];
+      /** Topmost mix/leaf: shrink this parent’s telegram strip. */
+      mixShrinkParentPath?: string[];
+    },
+  ) => {
+    const key = anchorKey(t);
+    const stripeParity = matchStripeByKey.get(key) ?? (opts.listIndex % 2);
+    const chrome = telegramLogRowChrome({
+      key,
+      t,
+      stripeParity,
+      mouseKeySet,
+      markedSet,
+      lastSelected,
+      contextKeys,
+      markColors,
+      activeTargetColors,
+      activeSourceColors,
+      railParents,
+      deltaBeforeMs,
+      deltaAfterMs,
+      spContextWindow,
+    });
+    const target = t.target_address;
+    const interactive = opts.interactiveIndex != null;
+    return (
+      <TelegramLogRow
+        className={`${chrome.selected ? ' marked' : ''}${chrome.latest ? ' latest' : ''}${chrome.isContext ? ' context' : ''}${chrome.rowMarked ? ' row-marked' : ''}`}
+        style={opts.style}
+        title={chrome.isContext
+          ? 'Unfiltered Time-Delta-Context — this telegram did not match the active filters'
+          : undefined}
+        dataIndex={opts.dataIndex}
+        dataAkey={key}
+        dataPackFlash={packFlash?.key === key ? String(packFlash.id) : undefined}
+        dataBandTelegram={opts.band}
+        onMouseDown={interactive
+          ? (e) => {
+              lastBandFocusPathRef.current = opts.band
+                ? (opts.bandPath ?? null)
+                : (opts.groupPath ?? null);
+              handleRowMouseDown(e);
+            }
+          : undefined}
+        onClick={interactive
+          ? (e) => handleRowClick(e, key, opts.interactiveIndex!)
+          : undefined}
+        rowRef={opts.rowRef}
+        pinOutlineId={pinOutline.has(key) ? pinOutline.get(key) : undefined}
+        railSigns={chrome.railSigns}
+        rowMarked={chrome.rowMarked}
+        markColor={chrome.markColor}
+        onRailMarkClick={interactive ? (e) => handleRailMarkClick(e, key) : undefined}
+        onRailColorClick={interactive ? (e) => handleRailColorClick(e, key) : undefined}
+        freezeRailStyle={freezeRailSticky(chrome.railBackground)}
+        cellsBackground={chrome.cellsBackground}
+        packFlashId={packFlash?.key === key ? packFlash.id : null}
+        mixShrink={undefined}
+        subgroupFold={opts.subgroupFoldParentPath
+          ? {
+              expanded: !subgroupsFoldedSet.has(serializeGroupPath(opts.subgroupFoldParentPath)),
+              onToggle: () => toggleSubgroupsFold(opts.subgroupFoldParentPath!),
+            }
+          : undefined}
+      >
+        <RowCells
+          t={t}
+          rowKey={key}
+          blanked={opts.blanked ?? ''}
+          visibleCols={visibleCols}
+          gridTemplate={gridTemplate}
+          visibleColumns={visibleColumns}
+          isContextRow={chrome.isContextRow}
+          flaggedBefore={beforeSet.has(key) || (contextForAll && !contextKeys?.has(key))}
+          flaggedAfter={afterSet.has(key) || (contextForAll && !contextKeys?.has(key))}
+          deltaContextEnabled={deltaFlagsOn}
+          deltaBeforeMs={deltaBeforeMs}
+          deltaAfterMs={deltaAfterMs}
+          timeSortAsc={timeSortAsc}
+          projectByGa={projectByGa}
+          sourceFiltered={filterSets.sources.has(t.source_address)}
+          targetFiltered={filterSets.targets.has(target)}
+          typeFiltered={filterSets.types.has(t.simplified_type || t.telegram_type)}
+          dptFiltered={t.dpt_main != null && filterSets.dpts.has(dptKey(t.dpt_main, t.dpt_sub))}
+          sourceFocused={focusedSourceSet.has(t.source_address)}
+          targetFocused={!!target && focusedTargetSet.has(target)}
+          sourceFocusFiltered={focusFilterSourceSet.has(t.source_address)}
+          targetFocusFiltered={!!target && focusFilterTargetSet.has(target)}
+          sourceVisualized={visualizedSourceSet.has(t.source_address)}
+          targetVisualized={!!target && visualizedTargetSet.has(target)}
+          sourceTargeted={targetSourceSet.has(t.source_address)}
+          targetTargeted={!!target && targetTargetSet.has(target)}
+          answered={isGroupRead(t) && readHasLaterResponse(gaReadIndex, t)}
+          readOutcome={isGroupRead(t)
+            ? (readOutcomes.get(readFollowKey(t)) ?? 'unanswered')
+            : null}
+          hasQuickTarget={onQuickTarget != null}
+          hasRowFocus={onRowFocus != null}
+          hasRowFocusFilter={onRowFocusFilter != null}
+          canSend={!!canSend}
+          panelMatched={Boolean(target && sendPanelAddresses?.has(target))}
+          jobActive={Boolean(target && activeSendJobAddresses?.has(target))}
+          latestTelegram={latestTelegram}
+          lineOrders={lineOrders}
+          timeFacets={timeFacets}
+          onTimeFacetsChange={setTimeFacets}
+          valueFacets={valueFacets}
+          onValueFacetsChange={setValueFacets}
+          onToggleLineOrder={toggleLineOrder}
+          groupMode={groupingSeamActive}
+          onCreateGroupFromCell={groupingSeamActive ? createGroupFromCell : undefined}
+          actions={rowActions}
+          sourceCellWash={chrome.sourceCellWash}
+          targetCellWash={chrome.targetCellWash}
+          freezeLeftByColId={freezeLefts.leftPxByColId}
+          colWidthPxById={colWidthPxById}
+          contentPadXPx={contentPadding ? CONTENT_PAD_X_REM * 16 * 2 : 0}
+        />
+      </TelegramLogRow>
+    );
+  };
+
+  /** Body group chrome (Obergruppe / Untergruppe) — shared by sticky pin + virtual rows. */
+  const renderBodyGroupRow = (
+    flat: Extract<FlatListRow, { kind: 'group' | 'mixHeader' }>,
+    opts: {
+      stripeParity: number;
+      sticky?: boolean;
+      rowRef?: React.Ref<HTMLDivElement>;
+      dataIndex?: number;
+      style?: React.CSSProperties;
+      /** When true, hide the painted row (virtual slot under a sticky Obergruppe). */
+      inertPlaceholder?: boolean;
+      /** In-flow row paints under the expanded sticky band — suppress Value only. */
+      valueBlankUnderExpandedSticky?: boolean;
+    },
+  ) => {
+    if (opts.inertPlaceholder) {
+      return (
+        <div
+          key={flat.rowKey}
+          data-index={opts.dataIndex}
+          ref={opts.rowRef}
+          aria-hidden
+          style={{
+            ...opts.style,
+            visibility: 'hidden',
+            pointerEvents: 'none',
+            height: opts.style?.height ?? undefined,
+          }}
+        />
+      );
+    }
+    let bodyGroupCells: ReactNode | undefined;
+    if (flat.kind === 'group' && flat.summary) {
+      const keyCol = (flat.keyColId
+        ?? COLUMNS.find(c => c.sortKey === flat.sortKey)?.id
+        ?? visibleCols[0]?.id) as ColId;
+      const summaryId = telegramGroupIdentity(flat.summary);
+      const summaryT: TelegramRow = telegramRowByIdentity.get(summaryId)
+        ?? ({
+          ...(groupView.rowByIdentity.get(summaryId) ?? flat.summary),
+          deltaMs: null,
+          deltaStr: null,
+          deltaNextStr: null,
+        } as TelegramRow);
+      const summaryKey = anchorKey(summaryT);
+      const summaryTarget = summaryT.target_address;
+      const keyColor = groupColorHex(flat.path);
+      const isOber = isBodyAllQfPath(flat.path);
+      // Obergruppe: no key wash — column text colours match the header
+      // (`--text-main` / TT column tokens). Untergruppen keep a light key tint.
+      const groupKeyWash = isOber
+        ? undefined
+        : `color-mix(in srgb, ${keyColor} 46%, var(--bg-tag))`;
+      // Summary = first QF-matched telegram by grouping sort. Every column
+      // shows that telegram’s values (no “All …” label in the key column).
+      bodyGroupCells = (
+        <RowCells
+          t={summaryT}
+          rowKey={summaryKey}
+          blanked={
+            opts.valueBlankUnderExpandedSticky && !isOber
+              ? 'value'
+              : ''
+          }
+          groupKeyColId={isOber ? undefined : keyCol}
+          groupKeyWash={groupKeyWash}
+          visibleCols={visibleCols}
+          gridTemplate={gridTemplate}
+          visibleColumns={visibleColumns}
+          isContextRow={false}
+          flaggedBefore={false}
+          flaggedAfter={false}
+          deltaContextEnabled={false}
+          deltaBeforeMs={0}
+          deltaAfterMs={0}
+          timeSortAsc={timeSortAsc}
+          projectByGa={projectByGa}
+          sourceFiltered={filterSets.sources.has(summaryT.source_address)}
+          targetFiltered={filterSets.targets.has(summaryTarget)}
+          typeFiltered={filterSets.types.has(
+            summaryT.simplified_type || summaryT.telegram_type,
+          )}
+          dptFiltered={summaryT.dpt_main != null
+            && filterSets.dpts.has(dptKey(summaryT.dpt_main, summaryT.dpt_sub))}
+          sourceFocused={focusedSourceSet.has(summaryT.source_address)}
+          targetFocused={!!summaryTarget && focusedTargetSet.has(summaryTarget)}
+          sourceFocusFiltered={focusFilterSourceSet.has(summaryT.source_address)}
+          targetFocusFiltered={!!summaryTarget && focusFilterTargetSet.has(summaryTarget)}
+          sourceVisualized={visualizedSourceSet.has(summaryT.source_address)}
+          targetVisualized={!!summaryTarget && visualizedTargetSet.has(summaryTarget)}
+          sourceTargeted={targetSourceSet.has(summaryT.source_address)}
+          targetTargeted={!!summaryTarget && targetTargetSet.has(summaryTarget)}
+          answered={isGroupRead(summaryT) && readHasLaterResponse(gaReadIndex, summaryT)}
+          readOutcome={isGroupRead(summaryT)
+            ? (readOutcomes.get(readFollowKey(summaryT)) ?? 'unanswered')
+            : null}
+          hasQuickTarget={onQuickTarget != null}
+          hasRowFocus={onRowFocus != null}
+          hasRowFocusFilter={onRowFocusFilter != null}
+          canSend={!!canSend}
+          panelMatched={Boolean(summaryTarget && sendPanelAddresses?.has(summaryTarget))}
+          jobActive={Boolean(summaryTarget && activeSendJobAddresses?.has(summaryTarget))}
+          latestTelegram={latestTelegram}
+          lineOrders={lineOrders}
+          timeFacets={timeFacets}
+          onTimeFacetsChange={setTimeFacets}
+          valueFacets={valueFacets}
+          onValueFacetsChange={setValueFacets}
+          onToggleLineOrder={toggleLineOrder}
+          groupMode={false}
+          actions={rowActions}
+          freezeLeftByColId={groupFreezeLeftByColId}
+          colWidthPxById={colWidthPxById}
+          contentPadXPx={contentPadding ? CONTENT_PAD_X_REM * 16 * 2 : 0}
+        />
+      );
+    }
+    return (
+      <TelegramGroupChromeRow
+        key={flat.rowKey}
+        row={flat}
+        gridTemplate={gridTemplate}
+        visibleColIds={visibleCols.map(c => c.id)}
+        stripeParity={opts.stripeParity}
+        cells={bodyGroupCells}
+        // Body sticky layer already positions the clone — opaque wash only.
+        pinnedOpaque={opts.sticky}
+        stickyAtBottom={groupStickAtBottom}
+        // Fixed rail slot by TIME sort only — Expand↔Shrink never moves.
+        foldAtTop={groupFoldAtTop}
+        // Same sticky rail as the column header so H-scroll keeps columns aligned.
+        freezeRailStyle={freezeRailSticky('var(--bg-tag)')}
+        // Measure the painted row itself (same as TG rows) — no outer slot
+        // wrapper that can be taller than the chrome and read as a gap.
+        rowRef={opts.rowRef}
+        dataIndex={opts.dataIndex}
+        style={opts.style}
+        onRowMouseDown={(e) => {
+          if (e.button !== 0) return;
+          pauseLiveFollowAtEdge();
+          // Scope Ctrl+A / Shift to this (Ober)gruppe — never across groups.
+          lastBandFocusPathRef.current = flat.path;
+          if (e.target instanceof Element
+            && e.target.closest('button, input, textarea, select, a, [role="button"]')) {
+            return;
+          }
+          tableRootRef.current?.focus({ preventScroll: true });
+        }}
+        onToggleCollapse={onGroupCollapsedChange ? foldBodyGroupPath : undefined}
+        onMixExpand={undefined}
+        colorHex={flat.kind === 'group' ? groupColorHex(flat.path) : undefined}
+        onCycleColor={flat.kind === 'group' ? cycleGroupPinColor : undefined}
+      />
+    );
+  };
 
   return (
     <div
@@ -6675,8 +8919,8 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
         // Primary-button press anywhere in the TT (chrome, rows, empty list):
         // auto-pause while following — same idea as TimeBrush right-handle mousedown.
         if (e.button !== 0) return;
-        pauseLiveFollowAtEdge();
         const t = e.target;
+        pauseLiveFollowAtEdge();
         if (!(t instanceof Element)) return;
         // Editable fields keep caret focus; everything else claims TT focus so
         // Ctrl+A selects telegrams rather than the page.
@@ -6712,7 +8956,10 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
         data-tt-chrome=""
         style={{
           position: 'relative',
-          flexShrink: 0,
+          // Eye-off: chrome fills the pane so the band can grow above the header.
+          ...(bodyUnderHeaderVisible
+            ? { flexShrink: 0 }
+            : { flex: 1, minHeight: 0, overflow: 'hidden' }),
           display: 'flex',
           flexDirection: 'column',
         }}
@@ -6797,8 +9044,8 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
           )}
         </div>
       )}
-      {/* Quick info bar (#311): same column grid as the quick filter — two plain
-          lines per column (time edges, Δt + rates, buffer/project/filter counts). */}
+      {/* Quick info bar (#311): same column grid as QF — two metric lines per
+          column (time edges, Δt + rates, buffer/project/filter counts). */}
       {infoShown && infoMetrics && (
         <div {...infoFold.outer} data-info-bar=""><div {...infoFold.inner}>
         <div style={{ position: 'relative', minWidth: 0, backdropFilter: 'var(--glass-blur)' }}>
@@ -6812,23 +9059,41 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
         >
         <div
           data-tt-h-wide=""
+          data-tt-qi-stack=""
           style={{
-            // Same surface as the column header below.
-            // Size to content; minHeight keeps two framed QI lines from being
-            // clipped if a sibling chrome change briefly tightens the fold.
-            // Glass stays on the non-scrolling wrapper — backdrop-filter on this
-            // sheet would break position:sticky freeze columns.
-            display: 'flex', borderBottom: '1px solid var(--border-color)', background: 'var(--bg-tag)',
-            flexShrink: 0, boxSizing: 'border-box',
-            width: '100%', minWidth: sheetMinWidth,
-            minHeight: TABLE_BAR_H,
+            // QI mirrors QF's two-field stack. Glass stays on the non-scrolling
+            // wrapper — backdrop-filter on this sheet would break sticky freeze.
+            display: 'flex',
+            flexDirection: 'column',
+            // Cyan grouping seam stays on the column-header ceiling (not QI).
+            borderBottom: '1px solid var(--border-color)',
+            background: 'var(--bg-tag)',
+            flexShrink: 0,
+            boxSizing: 'border-box',
+            width: '100%',
+            minWidth: sheetMinWidth,
           }}
         >
+        <div style={{
+          display: 'flex',
+          minHeight: TABLE_BAR_H,
+          boxSizing: 'border-box',
+        }}>
+          {/* QI rail: close chevron top-aligned (Layers lives on column headers). */}
           <div style={{
             width: RAIL_WIDTH, flexShrink: 0, display: 'flex', flexDirection: 'column',
+            justifyContent: 'flex-start',
+            padding: '0.25rem 0',
+            boxSizing: 'border-box',
             ...freezeRailSticky('var(--bg-tag)'),
           }}>
-            <div style={{ flex: 1, display: 'flex', alignItems: 'flex-start', justifyContent: 'center' }}>
+            <div style={{
+              height: QUICK_FILTER_FIELD_H,
+              display: 'flex',
+              alignItems: 'flex-start',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}>
               <button
                 className="quick-filter-bar-toggle open"
                 onClick={toggleInfoOpen}
@@ -6837,7 +9102,6 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
                 <ChevronDown size={13} />
               </button>
             </div>
-            <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }} />
           </div>
           <div
             data-tt-col-grid=""
@@ -6863,8 +9127,8 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
               );
               return (
                 <div key={c.id} style={infoColStyle(c.id)}>
-                  {timeEdge('oldest', infoMetrics.oldest, infoMetrics.oldestKey)}
-                  {timeEdge('newest', infoMetrics.newest, infoMetrics.newestKey)}
+                  {infoPrimary(timeEdge('oldest', infoMetrics.oldest, infoMetrics.oldestKey))}
+                  {infoSecondary(timeEdge('newest', infoMetrics.newest, infoMetrics.newestKey))}
                 </div>
               );
             }
@@ -6939,16 +9203,16 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
               };
               return (
                 <div key={c.id} style={infoColStyle(c.id)}>
-                  {deltaRow(
+                  {infoPrimary(deltaRow(
                     'low',
                     peak,
                     `Most telegrams ${rateSpan} in the current view — jump to the start of that burst`,
-                  )}
-                  {deltaRow(
+                  ))}
+                  {infoSecondary(deltaRow(
                     'high',
                     trough,
                     `Fewest telegrams ${rateSpan} in the current view — jump to the start of that window`,
-                  )}
+                  ))}
                 </div>
               );
             }
@@ -6973,10 +9237,10 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
               const filteredTitle = `${filteredCount} ${kind(filteredCount)} after SP/QF filters`;
               return (
                 <div key={c.id} style={infoColStyle(c.id)}>
-                  <span style={infoLineStyle} title={topTitle}>{topLabel}</span>
-                  <span style={infoLineStyle} title={filteredTitle}>
-                    {filteredCount}
-                  </span>
+                  {infoPrimary(<span style={infoLineStyle} title={topTitle}>{topLabel}</span>)}
+                  {infoSecondary(
+                    <span style={infoLineStyle} title={filteredTitle}>{filteredCount}</span>,
+                  )}
                 </div>
               );
             }
@@ -6987,39 +9251,43 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
               const bottom = types[1];
               return (
                 <div key={c.id} style={infoColStyle(c.id)}>
-                  {top
+                  {infoPrimary(top
                     ? <span style={infoLineStyle} title={allTitle}>{top[0]}: {top[1]}</span>
-                    : <span style={infoLineStyle}>0 types</span>}
-                  {bottom
+                    : <span style={infoLineStyle}>0 types</span>)}
+                  {infoSecondary(bottom
                     ? (
                       <span style={infoLineStyle} title={allTitle}>
                         {bottom[0]}: {bottom[1]}{types.length > 2 ? ` +${types.length - 2}` : ''}
                       </span>
                     )
-                    : infoBlank}
+                    : infoBlank)}
                 </div>
               );
             }
             if (c.id === 'dpt') {
               return (
                 <div key={c.id} style={infoColStyle(c.id)}>
-                  <span style={infoLineStyle}>{infoMetrics.dptCount} DPT{infoMetrics.dptCount !== 1 ? 's' : ''}</span>
-                  {infoBlank}
+                  {infoPrimary(
+                    <span style={infoLineStyle}>{infoMetrics.dptCount} DPT{infoMetrics.dptCount !== 1 ? 's' : ''}</span>,
+                  )}
+                  {infoSecondary(infoBlank)}
                 </div>
               );
             }
             return (
               <div key={c.id} style={infoColStyle(c.id)}>
-                <span
-                  style={infoLineStyle}
-                  title={infoMetrics.contextCount > 0
-                    ? 'Rows shown only as unfiltered Time-Delta-Context, not real filter matches (#343)'
-                    : undefined}
-                >
-                  {infoMetrics.count} telegram{infoMetrics.count !== 1 ? 's' : ''}
-                  {infoMetrics.contextCount > 0 ? ` · ${infoMetrics.contextCount} context` : ''}
-                </span>
-                {infoBlank}
+                {infoPrimary(
+                  <span
+                    style={infoLineStyle}
+                    title={infoMetrics.contextCount > 0
+                      ? 'Rows shown only as unfiltered Time-Delta-Context, not real filter matches (#343)'
+                      : undefined}
+                  >
+                    {infoMetrics.count} telegram{infoMetrics.count !== 1 ? 's' : ''}
+                    {infoMetrics.contextCount > 0 ? ` · ${infoMetrics.contextCount} context` : ''}
+                  </span>,
+                )}
+                {infoSecondary(infoBlank)}
               </div>
             );
           })}
@@ -7027,7 +9295,233 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
         </div>
         </div>
         </div>
+        </div>
         </div></div>
+      )}
+
+      {/* Shared above-header band: Focus watch ∪ pins (view persists when mode is off).
+          Eye-off: band fills above the column header (flat body + QF hidden). */}
+      {showSharedBand && (
+        <div
+          data-tt-shared-band=""
+          data-tt-grouping-open={bandOpen ? '' : undefined}
+          data-tt-group-body={bodyUnderHeaderVisible ? 'on' : 'off'}
+          style={{
+            position: 'relative',
+            minWidth: 0,
+            ...(bodyUnderHeaderVisible
+              ? {
+                  flexShrink: 0,
+                  maxHeight: bandOpen ? sharedBandMaxH : 0,
+                }
+              : {
+                  flex: 1,
+                  minHeight: 0,
+                  maxHeight: bandOpen ? undefined : 0,
+                }),
+            opacity: bandOpen ? 1 : 0,
+            // Scrollport for sticky group headers — no intermediate overflow:hidden
+            // (that would create a containing block and break position:sticky).
+            overflow: bandOpen ? 'auto' : 'hidden',
+            backdropFilter: 'var(--glass-blur)',
+            transition: bodyUnderHeaderVisible
+              ? `max-height ${GROUP_MODE_ANIM_MS}ms ease, opacity ${GROUP_MODE_ANIM_MS}ms ease`
+              : `opacity ${GROUP_MODE_ANIM_MS}ms ease`,
+          }}
+        >
+          <div style={{ minWidth: 0 }}>
+            <div data-tt-h-wide="" style={{ width: '100%', minWidth: sheetMinWidth, background: 'var(--bg-panel)' }}>
+              {displayBandRows.map((row, bandIdx) => {
+                if (row.kind === 'telegram') {
+                  const id = telegramGroupIdentity(row.telegram);
+                  const t = bandGroupDeltaByIdentity.get(id)
+                    ?? ({
+                      ...row.telegram,
+                      deltaMs: null,
+                      deltaStr: null,
+                      deltaNextStr: null,
+                    } as TelegramRow);
+                  const key = anchorKey(t);
+                  const bodyIdx = virtualIndexByAnchorKey.get(key) ?? bandIdx;
+                  // Wertsuppression: group column is already on the header row.
+                  const blankGroupCol = bandGroupBlankColumn(row.path) ?? '';
+                  return (
+                    <React.Fragment key={row.rowKey}>
+                      {renderTelegramLogRow(t, {
+                        listIndex: bandIdx,
+                        band: true,
+                        bandPath: row.path,
+                        interactiveIndex: bodyIdx,
+                        blanked: blankGroupCol,
+                      })}
+                    </React.Fragment>
+                  );
+                }
+                if (row.kind === 'group' && isColWatchPath(row.path) && row.summary) {
+                  const keyCol = (colWatchColId(row.path) ?? row.keyColId ?? '') as ColId;
+                  const pathId = serializeGroupPath(row.path);
+                  const chrome = bandCellChrome[pathId] ?? {};
+                  const localLineOrders: Record<LineOrderCol, LineOrder> = { ...lineOrders };
+                  if (isLineOrderCol(keyCol) && chrome.lineOrder) {
+                    localLineOrders[keyCol] = chrome.lineOrder;
+                  }
+                  const localTimeFacets = chrome.timeFacets ?? timeFacets;
+                  const localValueFacets = chrome.valueFacets ?? valueFacets;
+                  const summaryId = telegramGroupIdentity(row.summary);
+                  const summaryT: TelegramRow = bandGroupDeltaByIdentity.get(summaryId)
+                    ?? ({
+                      ...row.summary,
+                      deltaMs: null,
+                      deltaStr: null,
+                      deltaNextStr: null,
+                    } as TelegramRow);
+                  const summaryKey = anchorKey(summaryT);
+                  const summaryTarget = summaryT.target_address;
+                  const keyColor = groupColorHex(row.path);
+                  const groupKeyWash = `color-mix(in srgb, ${keyColor} 46%, var(--bg-tag))`;
+                  return (
+                    <TelegramGroupChromeRow
+                      key={row.rowKey}
+                      row={row}
+                      gridTemplate={gridTemplate}
+                      visibleColIds={visibleCols.map(c => c.id)}
+                      stripeParity={bandIdx}
+                      stickyInBand
+                      freezeRailStyle={freezeRailSticky('var(--bg-tag)')}
+                      selected={mouseKeySet.has(summaryKey)}
+                      onRowMouseDown={(e) => {
+                        lastBandFocusPathRef.current = row.path;
+                        if (e.button !== 0) return;
+                        pauseLiveFollowAtEdge();
+                        if (e.target instanceof Element
+                          && e.target.closest('button, input, textarea, select, a, [role="button"]')) {
+                          return;
+                        }
+                        tableRootRef.current?.focus({ preventScroll: true });
+                        const additive = e.ctrlKey || e.metaKey;
+                        const range = e.shiftKey;
+                        if (additive || range) e.preventDefault();
+                        applyRowSelection(
+                          summaryKey,
+                          virtualIndexByAnchorKey.get(summaryKey) ?? -1,
+                          { additive, range },
+                        );
+                      }}
+                      onToggleCollapse={onBandCollapsedChange ? foldBandGroupPath : undefined}
+                      colorHex={keyColor}
+                      onCycleColor={cycleGroupPinColor}
+                      cells={(
+                        <RowCells
+                          t={summaryT}
+                          rowKey={summaryKey}
+                          blanked=""
+                          groupKeyColId={keyCol}
+                          groupKeyWash={groupKeyWash}
+                          groupKeyLabel={row.label}
+                          onGotoInList={() => gotoBandTelegram(summaryT)}
+                          visibleCols={visibleCols}
+                          gridTemplate={gridTemplate}
+                          visibleColumns={visibleColumns}
+                          isContextRow={false}
+                          flaggedBefore={false}
+                          flaggedAfter={false}
+                          deltaContextEnabled={false}
+                          deltaBeforeMs={0}
+                          deltaAfterMs={0}
+                          timeSortAsc={timeSortAsc}
+                          projectByGa={projectByGa}
+                          sourceFiltered={filterSets.sources.has(summaryT.source_address)}
+                          targetFiltered={filterSets.targets.has(summaryTarget)}
+                          typeFiltered={filterSets.types.has(
+                            summaryT.simplified_type || summaryT.telegram_type,
+                          )}
+                          dptFiltered={summaryT.dpt_main != null
+                            && filterSets.dpts.has(dptKey(summaryT.dpt_main, summaryT.dpt_sub))}
+                          sourceFocused={focusedSourceSet.has(summaryT.source_address)}
+                          targetFocused={!!summaryTarget && focusedTargetSet.has(summaryTarget)}
+                          sourceFocusFiltered={focusFilterSourceSet.has(summaryT.source_address)}
+                          targetFocusFiltered={!!summaryTarget && focusFilterTargetSet.has(summaryTarget)}
+                          sourceVisualized={visualizedSourceSet.has(summaryT.source_address)}
+                          targetVisualized={!!summaryTarget && visualizedTargetSet.has(summaryTarget)}
+                          sourceTargeted={targetSourceSet.has(summaryT.source_address)}
+                          targetTargeted={!!summaryTarget && targetTargetSet.has(summaryTarget)}
+                          answered={isGroupRead(summaryT) && readHasLaterResponse(gaReadIndex, summaryT)}
+                          readOutcome={isGroupRead(summaryT)
+                            ? (readOutcomes.get(readFollowKey(summaryT)) ?? 'unanswered')
+                            : null}
+                          hasQuickTarget={onQuickTarget != null}
+                          hasRowFocus={onRowFocus != null}
+                          hasRowFocusFilter={onRowFocusFilter != null}
+                          canSend={!!canSend}
+                          panelMatched={Boolean(summaryTarget && sendPanelAddresses?.has(summaryTarget))}
+                          jobActive={Boolean(summaryTarget && activeSendJobAddresses?.has(summaryTarget))}
+                          latestTelegram={latestTelegram}
+                          lineOrders={localLineOrders}
+                          timeFacets={localTimeFacets}
+                          onTimeFacetsChange={(next) => {
+                            setBandCellChrome(prev => ({
+                              ...prev,
+                              [pathId]: { ...prev[pathId], timeFacets: next },
+                            }));
+                          }}
+                          valueFacets={localValueFacets}
+                          onValueFacetsChange={(next) => {
+                            setBandCellChrome(prev => ({
+                              ...prev,
+                              [pathId]: { ...prev[pathId], valueFacets: next },
+                            }));
+                          }}
+                          onToggleLineOrder={(id) => {
+                            if (!isLineOrderCol(keyCol) || id !== keyCol) return;
+                            setBandCellChrome(prev => {
+                              const cur = prev[pathId]?.lineOrder
+                                ?? localLineOrders[keyCol]
+                                ?? 'natural';
+                              return {
+                                ...prev,
+                                [pathId]: {
+                                  ...prev[pathId],
+                                  lineOrder: cur === 'swapped' ? 'natural' : 'swapped',
+                                },
+                              };
+                            });
+                          }}
+                          groupMode={false}
+                          actions={rowActions}
+                          freezeLeftByColId={groupFreezeLeftByColId}
+                          colWidthPxById={colWidthPxById}
+                          contentPadXPx={contentPadding ? CONTENT_PAD_X_REM * 16 * 2 : 0}
+                        />
+                      )}
+                    />
+                  );
+                }
+                return (
+                  <TelegramGroupChromeRow
+                    key={row.rowKey}
+                    row={row}
+                    gridTemplate={gridTemplate}
+                    visibleColIds={visibleCols.map(c => c.id)}
+                    stripeParity={bandIdx}
+                    stickyInBand={row.kind === 'group'}
+                    freezeRailStyle={freezeRailSticky('var(--bg-tag)')}
+                    onRowMouseDown={row.kind === 'group'
+                      ? (e) => {
+                          lastBandFocusPathRef.current = row.path;
+                          if (e.button !== 0) return;
+                          pauseLiveFollowAtEdge();
+                          tableRootRef.current?.focus({ preventScroll: true });
+                        }
+                      : undefined}
+                    onToggleCollapse={onBandCollapsedChange ? foldBandGroupPath : undefined}
+                    colorHex={row.kind === 'group' ? groupColorHex(row.path) : undefined}
+                    onCycleColor={row.kind === 'group' ? cycleGroupPinColor : undefined}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Header — same height as QI / QF / FilterPanel search row. */}
@@ -7045,10 +9539,48 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
         headerActionsEl,
       )}
       <div
+        ref={colHeaderWrapRef}
         data-tt-col-header=""
         data-col-header-status={colHeaderOwnsStatusRule ? 'filtering' : undefined}
-        style={{ position: 'relative', minWidth: 0, flexShrink: 0, backdropFilter: 'var(--glass-blur)' }}
+        data-tt-grouping={bandOpen ? '' : undefined}
+        style={{
+          position: 'relative',
+          minWidth: 0,
+          flexShrink: 0,
+          // Eye-off without a band: push the header to the pane bottom.
+          marginTop: !bodyUnderHeaderVisible && !(showSharedBand && bandOpen)
+            ? 'auto'
+            : undefined,
+          backdropFilter: 'var(--glass-blur)',
+        }}
       >
+      {/* Cyan grouping seam — ceiling fade + row-resize handle for the shared band. */}
+      {groupingSeamActive && (
+        <>
+          <div
+            aria-hidden
+            data-watchboard-status-rule-fade=""
+            style={{
+              ...watchboardStatusRuleFadeStyle(0),
+              opacity: 1,
+              transition: `opacity ${GROUP_MODE_ANIM_MS}ms ease`,
+            }}
+          />
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-valuenow={sharedBandMaxH}
+            aria-valuemin={MIN_SHARED_BAND_MAX_H}
+            aria-valuemax={MAX_SHARED_BAND_MAX_H}
+            aria-label="Resize shared group band"
+            title="Drag to resize the group band · double-click to reset"
+            data-tt-band-resize=""
+            className={`tt-band-resize-handle${bandResizeDragging ? ' dragging' : ''}`}
+            onMouseDown={bandOpen ? handleBandResizeStart : undefined}
+            onDoubleClick={bandOpen ? resetBandMaxH : undefined}
+          />
+        </>
+      )}
       <div
         ref={colHRef}
         onWheel={e => {
@@ -7062,66 +9594,107 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
         className={colHeaderOwnsStatusRule ? 'tt-col-header-status filtering' : undefined}
         style={{
           display: 'flex',
+          position: 'relative',
           background: 'var(--bg-tag)',
           zIndex: 10,
           // Glass stays on the non-scrolling wrapper — backdrop-filter on this
           // sheet would break position:sticky freeze columns.
           // Always the same 1px structural border — orange is the floating
           // overlay only (geometry-stable on Focus filter power).
+          // Cyan ceiling only while group *mode* is on (band view can stay without it).
+          borderTop: groupingSeamActive
+            ? '1px solid var(--status-watchboard, #06b6d4)'
+            : '1px solid transparent',
+          transition: `border-top-color ${GROUP_MODE_ANIM_MS}ms ease, height ${GROUP_MODE_ANIM_MS}ms ease`,
           borderBottom: '1px solid var(--border-color)',
-          height: TABLE_BAR_H,
+          // Eye-off hides L3; L1/L2 stay. Obergruppe strip grows between L2 and L3
+          // without resizing those bands (fixed top/bot heights).
+          height: (bodyUnderHeaderVisible ? TABLE_BAR_H : headerTopBandH)
+            + (headerOberOpen ? ROW_ESTIMATE : 0),
           boxSizing: 'border-box',
           width: '100%',
           minWidth: sheetMinWidth,
         }}
       >
-        {/* Left icon rail: show info / GotoTime / quick filter */}
+        {/* Left icon rail: QI/eye on L1; L2 GotoTime; L3 QF.
+            In group mode the Obergruppe strip’s own rail occupies the middle
+            band — no header icons in that slot. Grouping power is on L2 right. */}
         <div style={{
           width: RAIL_WIDTH, flexShrink: 0, display: 'flex', flexDirection: 'column',
           ...freezeRailSticky('var(--bg-tag)'),
         }}>
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-start', gap: '0.15rem' }}>
-            {showInfoBarToggle && (
-              <button
-                className="quick-filter-bar-toggle"
-                onClick={toggleInfoOpen}
-                title="Show info bar"
-              >
-                <ChevronUp size={13} />
-              </button>
-            )}
-          </div>
-          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <GotoTimeControl seedMs={newestMs} onGoto={gotoTime} onRecall={jumpToLastGoto} />
-          </div>
           <div style={{
-            flex: 1, display: 'flex', alignItems: 'flex-end', justifyContent: 'center',
-            overflow: 'visible',
+            flex: '0 0 auto',
+            height: headerTopBandH,
+            display: 'flex',
+            flexDirection: 'column',
           }}>
-            {quickOpen ? (
-              <CategoryPowerToggle
-                enabled={quickEnabled}
-                hasSelections={hasQuickContent}
-                allowEnableEmpty
-                iconSize={11}
-                onClick={handleQuickEnabledToggleClick}
-                title={
-                  quickEnabled
-                    ? 'Disable quick filter (keeps patterns) · Ctrl clears all quick-filter cells'
-                    : 'Enable quick filter · Ctrl clears all quick-filter cells'
-                }
-                ariaLabel={quickEnabled ? 'Disable quick filter (keeps patterns)' : 'Enable quick filter'}
-              />
-            ) : (
-              <button
-                className="quick-filter-bar-toggle"
-                onClick={toggleQuickOpen}
-                title="Show quick filter bar"
-              >
-                <ChevronDown size={13} />
-              </button>
-            )}
+            <div style={{
+              flex: 1, minHeight: 0,
+              display: 'flex', flexDirection: 'column',
+              alignItems: 'center', justifyContent: 'flex-start', gap: '0.15rem',
+            }}>
+              {showInfoBarToggle && (
+                <button
+                  className="quick-filter-bar-toggle"
+                  onClick={toggleInfoOpen}
+                  title="Show info bar"
+                >
+                  <ChevronUp size={13} />
+                </button>
+              )}
+            </div>
+            <div style={{
+              flex: 1, minHeight: 0,
+              display: 'flex', alignItems: 'center', justifyContent: 'center',
+            }}>
+              <GotoTimeControl seedMs={newestMs} onGoto={gotoTime} onRecall={jumpToLastGoto} />
+            </div>
           </div>
+          {headerOberFold.mounted ? (
+            <div
+              data-tt-group-header-preview-rail=""
+              aria-hidden
+              style={{
+                flex: '0 0 auto',
+                height: headerOberOpen ? ROW_ESTIMATE : 0,
+                transition: `height ${GROUP_MODE_ANIM_MS}ms ease`,
+                overflow: 'hidden',
+              }}
+            />
+          ) : null}
+          {bodyUnderHeaderVisible ? (
+            <div style={{
+              flex: '0 0 auto',
+              height: headerBotBandH,
+              display: 'flex', alignItems: 'flex-end', justifyContent: 'center',
+              overflow: 'visible',
+            }}>
+              {quickOpen ? (
+                <CategoryPowerToggle
+                  enabled={quickEnabled}
+                  hasSelections={hasQuickContent}
+                  allowEnableEmpty
+                  iconSize={11}
+                  onClick={handleQuickEnabledToggleClick}
+                  title={
+                    quickEnabled
+                      ? 'Disable quick filter (keeps patterns) · Ctrl clears all quick-filter cells'
+                      : 'Enable quick filter · Ctrl clears all quick-filter cells'
+                  }
+                  ariaLabel={quickEnabled ? 'Disable quick filter (keeps patterns)' : 'Enable quick filter'}
+                />
+              ) : (
+                <button
+                  className="quick-filter-bar-toggle"
+                  onClick={toggleQuickOpen}
+                  title="Show quick filter bar"
+                >
+                  <ChevronDown size={13} />
+                </button>
+              )}
+            </div>
+          ) : null}
         </div>
         <div
           data-tt-col-grid=""
@@ -7135,6 +9708,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
             color: 'var(--text-main)',
             fontSize: '0.875rem',
             fontWeight: 700,
+            position: 'relative',
           }}
         >
         {visibleCols.map((c, i) => (
@@ -7191,217 +9765,186 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
               applyAltColumnHeader(c);
             }}
           >
-            <div style={{ flex: 1, minHeight: 0, padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: '0.4rem' }}>
-              {c.id === 'delta' && (deltaBeforeMs > 0 || deltaAfterMs > 0) && (
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  {deltaBeforeMs > 0 && (
-                    <ContextSideHeaderToggle
-                      side="before"
-                      state={beforeFlagState}
-                      onClick={e => handleHeaderSideClick('before', e)}
-                    />
-                  )}
-                  {deltaAfterMs > 0 && (
-                    <ContextSideHeaderToggle
-                      side="after"
-                      state={afterFlagState}
-                      onClick={e => handleHeaderSideClick('after', e)}
-                    />
-                  )}
-                </span>
-              )}
-              {(c.id === 'source' || c.id === 'target') && (() => {
-                const isSource = c.id === 'source';
-                const focusOn = isSource ? sourceFocusOn : targetFocusOn;
-                const focusCount = isSource ? sourceFilterCount : targetFilterCount;
-                const focusEnabled = focusCount > 0;
-                const side = isSource ? 'source' : 'target';
-                return (
-                  <span style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                    <button
-                      type="button"
-                      aria-pressed={focusOn}
-                      disabled={!focusEnabled && !onFocusCategorySelect}
-                      aria-label={isSource ? 'Filter list by focused sources' : 'Filter list by focused targets'}
-                      data-focus-only={isSource ? 'source' : 'target'}
-                      data-power={focusEnabled ? (focusOn ? 'on' : 'armed') : 'off'}
-                      onClick={e => {
-                        e.stopPropagation();
-                        const gesture = toggleGesture(e);
-                        if (gesture.kind === 'none') return;
-                        // Ctrl-only: clear focused filter addresses (header
-                        // power has no multi-select to "collect").
-                        if (gesture.kind === 'toggle' && !gesture.exclusive && !gesture.navigate) {
-                          if (isSource) {
-                            onFocusSourceAddressesChange?.([]);
-                            setSourceFocusOn(false);
-                          } else {
-                            onFocusTargetAddressesChange?.([]);
-                            setTargetFocusOn(false);
-                          }
-                          requestDisplayPinRef.current();
-                          return;
-                        }
-                        if (gesture.kind === 'toggle') {
-                          if (gesture.navigate) {
-                            // Alt / Ctrl-Alt: activate (when armed) + open Focus.
-                            if (focusEnabled) {
-                              if (isSource) setSourceFocusOn(true);
-                              else setTargetFocusOn(true);
-                            }
-                          } else if (focusEnabled) {
-                            // Plain: exclusive power toggle.
-                            if (isSource) setSourceFocusOn(on => !on);
-                            else setTargetFocusOn(on => !on);
-                          }
-                        }
-                        if (gesture.kind === 'navigate' || (gesture.kind === 'toggle' && gesture.navigate)) {
-                          onFocusCategorySelect?.(isSource ? 'pa' : 'ga');
-                        }
-                        requestDisplayPinRef.current();
-                      }}
-                      title={!focusEnabled
-                        ? `Turn on a ${side} filter toggle in the Focus panel to filter the list · Alt-click opens Focus`
-                        : isSource
-                          ? (focusOn
-                            ? `Filtering the list to ${focusCount} source filter toggle${focusCount === 1 ? '' : 's'} — click to show every source · Ctrl-click clears them · Alt-click keeps filtering and opens Focus`
-                            : 'Show only sources whose filter toggle is on in the Focus panel · Ctrl-click clears them · Alt-click activates and opens Focus')
-                          : (focusOn
-                            ? `Filtering the list to ${focusCount} target filter toggle${focusCount === 1 ? '' : 's'} — click to show every target · Ctrl-click clears them · Alt-click keeps filtering and opens Focus`
-                            : 'Show only targets whose filter toggle is on in the Focus panel · Ctrl-click clears them · Alt-click activates and opens Focus')}
-                      style={{
-                        ...categoryPowerStyle(focusOn, focusEnabled),
-                        width: 16,
-                        height: 16,
-                        padding: 0,
-                        justifyContent: 'center',
-                        boxSizing: 'border-box',
-                        userSelect: 'none',
-                        cursor: focusEnabled || onFocusCategorySelect ? 'pointer' : 'not-allowed',
-                        opacity: focusEnabled ? 1 : 0.4,
-                        transition: 'background 0.15s, border-color 0.15s, color 0.15s',
-                      }}
-                    >
-                      <Search className="filter-icon" size={10} strokeWidth={2.5} aria-hidden />
-                    </button>
-                    <span
-                      onClick={e => {
-                        e.stopPropagation();
-                        // Plain click only — modifiers belong to the filter toggle.
-                        if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-                        onFocusCategorySelect?.(isSource ? 'pa' : 'ga');
-                      }}
-                      title={isSource ? 'Switch the Focus panel to Devices' : 'Switch the Focus panel to Group Addresses'}
-                      style={{
-                        fontWeight: 400, fontSize: '0.68rem', color: 'var(--text-dim)',
-                        textTransform: 'none', letterSpacing: 'normal', userSelect: 'none',
-                        cursor: onFocusCategorySelect ? 'pointer' : 'default',
-                      }}
-                    >
-                      focus
-                    </span>
-                  </span>
-                );
-              })()}
-            </div>
-            <div style={{ flex: 1, minHeight: 0, padding: 0, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-              {c.id === 'delta' ? (
-                <button
-                  className="sort-header"
-                  data-repeat-blank={repeatBlank.has(c.id) ? '' : undefined}
-                  onClick={e => { if (e.altKey) return; handleDeltaHeaderClick(); }}
-                  title={`${deltaSortActive
-                    ? 'Sorted by time delta — click to flip direction; click any other column to return to live order'
-                    : 'Sort by time delta (exclusive — pauses live scrolling and freezes the current order)'} · ${altHeaderHint(c)}`}
-                >
-                  {c.label} {deltaSortActive && (deltaSortDirection === 'asc' ? <ChevronUp size={14} /> : <ChevronDown size={14} />)}
-                </button>
-              ) : c.sortKey ? (
-                <button
-                  className="sort-header"
-                  data-repeat-blank={repeatBlank.has(c.id) ? '' : undefined}
-                  onClick={(e) => {
-                    if (e.altKey) return;
-                    handleColumnSort(c.sortKey!, { additive: e.ctrlKey || e.metaKey });
-                  }}
-                  title={`Click to sort · ctrl/cmd-click to add as a further sort level (TIME is always the deepest tiebreaker) · ${altHeaderHint(c)}`}
-                >
-                  {c.label} {renderSortArrow(c.sortKey)}
-                </button>
-              ) : (
-                <span>{c.label}</span>
-              )}
-            </div>
-            <div style={{ flex: 1, minHeight: 0, padding: 0, display: 'flex', alignItems: 'flex-end', justifyContent: 'flex-start', gap: '0.35rem' }}>
-              {c.id === 'delta' && !quickOpen && spContextPossible && (
-                <CategoryPowerToggle
-                  enabled={activeFilters.qfDeltaContextEnabled}
-                  hasSelections
-                  iconSize={11}
-                  onClick={() => {
-                    onDeltaContextEnabledChange?.(!activeFilters.qfDeltaContextEnabled);
-                    requestDisplayPinRef.current();
-                  }}
-                  title={activeFilters.qfDeltaContextEnabled
-                    ? 'Hide side-panel Time-Delta context'
-                    : 'Show side-panel Time-Delta context'}
-                  ariaLabel={activeFilters.qfDeltaContextEnabled
-                    ? 'Hide side-panel Time-Delta context'
-                    : 'Show side-panel Time-Delta context'}
-                />
-              )}
-              {quickOpen && (() => {
-                if (c.id === 'delta') {
-                  const windowSet = columnHasQuickContent('delta');
-                  const qfDeltaOn = activeFilters.qfDeltaContextEnabled;
-                  const focusArms = focusIsFiltering;
-                  const canArm = windowSet && (qfWouldFilter || focusArms);
-                  // Open but neither QF nor Focus filtering: the power stays
-                  // toggleable and dimmed, and it does not change the context.
-                  const contextPowerIdle = !qfIsFiltering && !focusArms;
-                  const idleTitle = qfDeltaOn
-                    ? 'Time-Delta context power is on, but inactive until a Quick Filter column is filtering'
-                    : 'Time-Delta context power is off, and inactive until a Quick Filter column is filtering';
-                  return (
-                    <>
-                      <CategoryPowerToggle
-                        enabled={qfDeltaOn}
-                        hasSelections={contextPowerIdle || qfDeltaOn || canArm}
-                        iconSize={11}
-                        onClick={(e) => handleQuickColumnToggleClick(e, 'delta')}
-                        title={contextPowerIdle
-                          ? idleTitle
-                          : qfDeltaOn
-                            ? 'Disable Time-Delta-Context window (keeps values) · Ctrl clears values'
-                            : !windowSet
-                              ? 'Set a Quick-Filter before/after window first'
-                              : !qfWouldFilter && !focusArms
-                                ? 'Time-Delta-Context needs an active Quick Filter pattern or Focus filter'
-                                : quickEnabled || focusArms
-                                  ? 'Enable Time-Delta-Context window · Ctrl clears values'
-                                  : 'Enable Time-Delta-Context window (also enables Quick Filter) · Ctrl clears values'}
-                        style={contextPowerIdle ? { opacity: 0.45 } : undefined}
+            {/* Fixed L1+L2 band — does not resize when Obergruppe strip opens. */}
+            <div style={{
+              flex: '0 0 auto',
+              height: headerTopBandH,
+              display: 'flex',
+              flexDirection: 'column',
+              minWidth: 0,
+            }}>
+              {/* L1: Focus icon centered in source/target; "focus" text hangs right. */}
+              <div style={{
+                flex: 1, minHeight: 0, padding: 0, display: 'flex', alignItems: 'center',
+                justifyContent: 'flex-start', gap: '0.4rem', position: 'relative',
+              }}>
+                {bodyUnderHeaderVisible && c.id === 'delta' && (deltaBeforeMs > 0 || deltaAfterMs > 0) && (
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    {deltaBeforeMs > 0 && (
+                      <ContextSideHeaderToggle
+                        side="before"
+                        state={beforeFlagState}
+                        onClick={e => handleHeaderSideClick('before', e)}
                       />
-                    </>
-                  );
-                }
-                const hasContent = columnHasQuickContent(c.id);
-                const colOn = quickEnabled && isQuickColumnEnabled(c.id);
-                return (
-                  <CategoryPowerToggle
-                    enabled={colOn}
-                    hasSelections={hasContent}
-                    iconSize={11}
-                    onClick={(e) => handleQuickColumnToggleClick(e, c.id)}
-                    title={
-                      colOn
-                        ? `Disable quick filter for ${c.label} · Ctrl clears this column's quick-filter cells`
-                        : `Enable quick filter for ${c.label} · Ctrl clears this column's quick-filter cells`
-                    }
-                  />
-                );
-              })()}
+                    )}
+                    {deltaAfterMs > 0 && (
+                      <ContextSideHeaderToggle
+                        side="after"
+                        state={afterFlagState}
+                        onClick={e => handleHeaderSideClick('after', e)}
+                      />
+                    )}
+                  </span>
+                )}
+                {bodyUnderHeaderVisible && (c.id === 'source' || c.id === 'target') && (
+                  <span style={{
+                    position: 'absolute',
+                    left: '50%',
+                    transform: 'translateX(-50%)',
+                    display: 'inline-flex',
+                    pointerEvents: 'auto',
+                  }}>
+                    {renderFocusPowerChrome(c.id)}
+                  </span>
+                )}
+              </div>
+              {/* L2: sort label left; Layers power right on groupable columns. */}
+              <div style={{
+                flex: 1, minHeight: 0, padding: 0, display: 'flex', alignItems: 'center',
+                gap: '0.4rem', justifyContent: 'space-between', minWidth: 0,
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', minWidth: 0 }}>
+                  {c.id === 'delta' ? (
+                    <button
+                      className="sort-header"
+                      data-repeat-blank={repeatBlank.has(c.id) ? '' : undefined}
+                      onClick={e => { if (e.altKey) return; handleDeltaHeaderClick(); }}
+                      title={`${deltaSortActive
+                        ? 'Sorted by time delta — click to flip direction; click any other column to return to live order'
+                        : 'Sort by time delta (exclusive — pauses live scrolling and freezes the current order)'} · ${altHeaderHint(c)}`}
+                    >
+                      {c.label} {deltaSortActive && (deltaSortDirection === 'asc' ? <ChevronUp size={14} /> : <ChevronDown size={14} />)}
+                    </button>
+                  ) : c.sortKey ? (
+                    <span
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: '0.15rem', minWidth: 0 }}
+                    >
+                      <button
+                        className="sort-header"
+                        data-repeat-blank={repeatBlank.has(c.id) ? '' : undefined}
+                        onClick={(e) => {
+                          if (e.altKey) return;
+                          handleColumnSort(c.sortKey!, { additive: e.ctrlKey || e.metaKey });
+                        }}
+                        title={`Click to sort · ctrl/cmd-click to add as a further sort level (TIME is always the deepest tiebreaker) · ${altHeaderHint(c)}`}
+                      >
+                        {c.label} {(() => {
+                          const key = c.sortKey!;
+                          const idx = sortConfig.findIndex(l => l.key === key);
+                          if (idx === -1) return null;
+                          return sortConfig[idx].direction === 'asc'
+                            ? <ChevronUp size={14} />
+                            : <ChevronDown size={14} />;
+                        })()}
+                      </button>
+                      {renderSortLevelBadge(c.sortKey)}
+                    </span>
+                  ) : (
+                    <span>{c.label}</span>
+                  )}
+                </div>
+                {isGroupableColId(c.id) ? renderColumnGroupingPower(c.id) : null}
+              </div>
             </div>
+            {headerOberFold.mounted ? (
+              <div
+                data-tt-group-header-preview-slot=""
+                aria-hidden
+                style={{
+                  flex: '0 0 auto',
+                  height: headerOberOpen ? ROW_ESTIMATE : 0,
+                  transition: `height ${GROUP_MODE_ANIM_MS}ms ease`,
+                  overflow: 'hidden',
+                }}
+              />
+            ) : null}
+            {bodyUnderHeaderVisible && (
+              <div style={{
+                flex: '0 0 auto',
+                height: headerBotBandH,
+                padding: 0, display: 'flex', alignItems: 'flex-end',
+                justifyContent: 'flex-start', gap: '0.35rem', position: 'relative',
+              }}>
+                {c.id === 'delta' && !quickOpen && spContextPossible && (
+                  <CategoryPowerToggle
+                    enabled={activeFilters.qfDeltaContextEnabled}
+                    hasSelections
+                    iconSize={11}
+                    onClick={() => {
+                      onDeltaContextEnabledChange?.(!activeFilters.qfDeltaContextEnabled);
+                      requestDisplayPinRef.current();
+                    }}
+                    title={activeFilters.qfDeltaContextEnabled
+                      ? 'Hide side-panel Time-Delta context'
+                      : 'Show side-panel Time-Delta context'}
+                    ariaLabel={activeFilters.qfDeltaContextEnabled
+                      ? 'Hide side-panel Time-Delta context'
+                      : 'Show side-panel Time-Delta context'}
+                  />
+                )}
+                {quickOpen && (() => {
+                  if (c.id === 'delta') {
+                    const windowSet = columnHasQuickContent('delta');
+                    const qfDeltaOn = activeFilters.qfDeltaContextEnabled;
+                    const focusArms = focusIsFiltering;
+                    const canArm = windowSet && (qfWouldFilter || focusArms);
+                    // Open but neither QF nor Focus filtering: the power stays
+                    // toggleable and dimmed, and it does not change the context.
+                    const contextPowerIdle = !qfIsFiltering && !focusArms;
+                    const idleTitle = qfDeltaOn
+                      ? 'Time-Delta context power is on, but inactive until a Quick Filter column is filtering'
+                      : 'Time-Delta context power is off, and inactive until a Quick Filter column is filtering';
+                    return (
+                      <>
+                        <CategoryPowerToggle
+                          enabled={qfDeltaOn}
+                          hasSelections={contextPowerIdle || qfDeltaOn || canArm}
+                          iconSize={11}
+                          onClick={(e) => handleQuickColumnToggleClick(e, 'delta')}
+                          title={contextPowerIdle
+                            ? idleTitle
+                            : qfDeltaOn
+                              ? 'Disable Time-Delta-Context window (keeps values) · Ctrl clears values'
+                              : !windowSet
+                                ? 'Set a Quick-Filter before/after window first'
+                                : !qfWouldFilter && !focusArms
+                                  ? 'Time-Delta-Context needs an active Quick Filter pattern or Focus filter'
+                                  : quickEnabled || focusArms
+                                    ? 'Enable Time-Delta-Context window · Ctrl clears values'
+                                    : 'Enable Time-Delta-Context window (also enables Quick Filter) · Ctrl clears values'}
+                          style={contextPowerIdle ? { opacity: 0.45 } : undefined}
+                        />
+                      </>
+                    );
+                  }
+                  const hasContent = columnHasQuickContent(c.id);
+                  const colOn = quickEnabled && isQuickColumnEnabled(c.id);
+                  return (
+                    <CategoryPowerToggle
+                      enabled={colOn}
+                      hasSelections={hasContent}
+                      iconSize={11}
+                      onClick={(e) => handleQuickColumnToggleClick(e, c.id)}
+                      title={
+                        colOn
+                          ? `Disable quick filter for ${c.label} · Ctrl clears this column's quick-filter cells`
+                          : `Enable quick filter for ${c.label} · Ctrl clears this column's quick-filter cells`
+                      }
+                    />
+                  );
+                })()}
+              </div>
+            )}
             {i < visibleCols.length - 1 && (
               <div
                 className={`col-resize-handle${nearResizeCol === c.id ? ' near' : ''}`}
@@ -7414,6 +9957,113 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
           </div>
         ))}
         </div>
+        {heldHeaderOber ? (() => {
+          const g = heldHeaderOber.g;
+          const preview = heldHeaderOber.preview;
+          const previewKey = anchorKey(preview);
+          const previewTarget = preview.target_address;
+          const isOber = isBodyAllQfPath(g.path);
+          // Obergruppe in the header: no key wash — column colours match header text.
+          const headerOberCells = (
+            <RowCells
+              t={preview}
+              rowKey={previewKey}
+              blanked=""
+              groupKeyColId={undefined}
+              groupKeyWash={undefined}
+              visibleCols={visibleCols}
+              gridTemplate={gridTemplate}
+              visibleColumns={visibleColumns}
+              isContextRow={false}
+              flaggedBefore={false}
+              flaggedAfter={false}
+              deltaContextEnabled={false}
+              deltaBeforeMs={0}
+              deltaAfterMs={0}
+              timeSortAsc={timeSortAsc}
+              projectByGa={projectByGa}
+              sourceFiltered={filterSets.sources.has(preview.source_address)}
+              targetFiltered={filterSets.targets.has(previewTarget)}
+              typeFiltered={filterSets.types.has(
+                preview.simplified_type || preview.telegram_type,
+              )}
+              dptFiltered={preview.dpt_main != null
+                && filterSets.dpts.has(dptKey(preview.dpt_main, preview.dpt_sub))}
+              sourceFocused={focusedSourceSet.has(preview.source_address)}
+              targetFocused={!!previewTarget && focusedTargetSet.has(previewTarget)}
+              sourceFocusFiltered={focusFilterSourceSet.has(preview.source_address)}
+              targetFocusFiltered={!!previewTarget && focusFilterTargetSet.has(previewTarget)}
+              sourceVisualized={visualizedSourceSet.has(preview.source_address)}
+              targetVisualized={!!previewTarget && visualizedTargetSet.has(previewTarget)}
+              sourceTargeted={targetSourceSet.has(preview.source_address)}
+              targetTargeted={!!previewTarget && targetTargetSet.has(previewTarget)}
+              answered={isGroupRead(preview) && readHasLaterResponse(gaReadIndex, preview)}
+              readOutcome={isGroupRead(preview)
+                ? (readOutcomes.get(readFollowKey(preview)) ?? 'unanswered')
+                : null}
+              hasQuickTarget={onQuickTarget != null}
+              hasRowFocus={onRowFocus != null}
+              hasRowFocusFilter={onRowFocusFilter != null}
+              canSend={!!canSend}
+              panelMatched={Boolean(previewTarget && sendPanelAddresses?.has(previewTarget))}
+              jobActive={Boolean(previewTarget && activeSendJobAddresses?.has(previewTarget))}
+              latestTelegram={latestTelegram}
+              lineOrders={lineOrders}
+              onToggleLineOrder={toggleLineOrder}
+              timeFacets={timeFacets}
+              onTimeFacetsChange={setTimeFacets}
+              valueFacets={valueFacets}
+              onValueFacetsChange={setValueFacets}
+              groupMode={false}
+              actions={rowActions}
+              freezeLeftByColId={freezeLefts.leftPxByColId}
+              colWidthPxById={colWidthPxById}
+              contentPadXPx={contentPadding ? CONTENT_PAD_X_REM * 16 * 2 : 0}
+            />
+          );
+          return (
+            <div
+              data-tt-group-header-preview=""
+              data-tt-obergruppe-header={isOber ? '' : undefined}
+              style={{
+                position: 'absolute',
+                left: 0,
+                right: 0,
+                // Fixed under L1+L2; L3 stays put below while the strip unfolds.
+                top: headerTopBandH,
+                zIndex: 3,
+                boxSizing: 'border-box',
+              }}
+            >
+              <div {...headerOberFold.outer}>
+                <div {...headerOberFold.inner}>
+                  <div
+                    style={{
+                      height: ROW_ESTIMATE,
+                      borderTop: '1px solid var(--border-subtle, var(--border-color))',
+                      borderBottom: '1px solid var(--border-subtle, var(--border-color))',
+                      boxSizing: 'border-box',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <TelegramGroupChromeRow
+                      row={g}
+                      gridTemplate={gridTemplate}
+                      visibleColIds={visibleCols.map(c => c.id)}
+                      cells={headerOberCells}
+                      foldAtTop={groupFoldAtTop}
+                      freezeRailStyle={freezeRailSticky('var(--bg-tag)')}
+                      colorHex={groupColorHex(g.path)}
+                      onCycleColor={cycleGroupPinColor}
+                      onToggleCollapse={onGroupCollapsedChange ? foldBodyGroupPath : undefined}
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })() : null}
+
       </div>
       </div>
       {/* Gear floats on the label row — absolute, no layout shift. */}
@@ -7481,8 +10131,9 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
           Cells stay editable even when a column or the bar is toggled off;
           only filtering is paused. The hide toggle stays full-strength.
           Bottom rule: dark when disabled, gray when on but empty, orange when the
-          Quick Filter or the Focus filter is filtering. */}
-      {quickFold.mounted && (
+          Quick Filter or the Focus filter is filtering.
+          Hidden with the body in Watchboard (eye toggle). */}
+      {bodyUnderHeaderVisible && quickFold.mounted && (
         <div {...quickFold.outer}><div {...quickFold.inner}>
         <div
           ref={qfHRef}
@@ -7679,7 +10330,8 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
       </div>
 
       {/* Body area — relative wrapper so the jump-to-live pill (#202) anchors
-          below the header, not over it. */}
+          below the header, not over it. Hidden with QF in Watchboard (eye). */}
+      {bodyUnderHeaderVisible && (
       <div ref={pillHostRef} style={{ flex: 1, position: 'relative', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
 
       {/* Jump-to-live pill — telegrams newer than the newest one on screen
@@ -7743,16 +10395,28 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
           </button>
           <button
             className="marks-pill-clear"
-            title="Alt clears all marks"
-            onClick={e => {
-              const gesture = lossGesture(e, 'delete-only');
-              if (gesture === 'flash') { flashLoss(e.currentTarget); return; }
-              if (gesture === 'delete') clearMarks();
-            }}
+            title="Clear all marks"
+            onClick={() => clearMarks()}
           >
             <X size={13} /> Clear {pillCount} mark{pillCount === 1 ? '' : 's'}
           </button>
         </div>
+      )}
+
+      {/* Soft cyan wash over the flat SP+QF body while group mode is on.
+          Above sticky freeze rail/cols (z 2–3), below scrollbar/overview (14+). */}
+      {groupingSeamActive && (
+        <div
+          aria-hidden
+          data-tt-group-body-wash=""
+          style={{
+            position: 'absolute',
+            inset: 0,
+            background: 'color-mix(in srgb, var(--status-watchboard, #06b6d4) 1.4%, transparent)',
+            pointerEvents: 'none',
+            zIndex: FREEZE_RAIL_Z + 1,
+          }}
+        />
       )}
 
       {/* Virtualized Body */}
@@ -7786,7 +10450,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
         }}
         className="custom-scrollbar"
       >
-        {telegramRows.length === 0 ? (
+        {bodyRowCount === 0 ? (
           <div style={{ padding: '4rem', textAlign: 'center', color: 'var(--text-dim)', fontSize: '0.875rem', width: '100%', minWidth: bodyMinWidth }}>
             No data available.
           </div>
@@ -7806,7 +10470,6 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
               }}
             >
               {(() => {
-                const virtualItems = virtualizer.getVirtualItems();
                 // Fully inside the viewport (same coords as snapshotView). A
                 // clipped edge row does not count — the first/last full row
                 // of a repeat-blank column keeps the value instead.
@@ -7815,6 +10478,9 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
                   ? port.scrollTop - (liveEdge === 'bottom' ? oppositeSpacerPx : 0)
                   : 0;
                 const viewBottom = viewTop + (port?.clientHeight ?? 0);
+                const flatRows = virtualSourceRows ?? telegramRows;
+                const stickInsetPx = expandedStickInsetPx;
+                const virtualItems = virtualizer.getVirtualItems();
                 let topFullyVisible: number | undefined;
                 let bottomFullyVisible: number | undefined;
                 for (const item of virtualItems) {
@@ -7822,284 +10488,198 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
                   if (topFullyVisible == null) topFullyVisible = item.index;
                   bottomFullyVisible = item.index;
                 }
-                return virtualItems.map((virtualRow) => {
-                const t = telegramRows[virtualRow.index];
-                const key = anchorKey(t);
-                // Mouse selection drives the cells wash; rail mark is separate.
-                const selected = mouseKeySet.has(key);
-                const rowMarked = markedSet.has(key);
-                const latest = selected && key === lastSelected;
-                // Present only as unfiltered Time-Delta-Context, not a real filter
-                // match (#343) — a distinct wash, but selection still takes priority.
-                const isContextRow = !!contextKeys?.has(key);
-                const isContext = !selected && isContextRow;
-                // Explicit rail row colour washes the cells strip; GA / device
-                // colours stay on their own address cells and must not composite
-                // over the row-colour wash (transparent mixes would blend them).
-                const markColor = markColorFromIndex(markColors[key]);
-                const gaColor = activeTargetColors[t.target_address];
-                const sourceColor = activeSourceColors[t.source_address];
-                const stripeBase = matchStripeAt[virtualRow.index] % 2 === 0
-                  ? 'var(--bg-subtle)'
-                  : 'var(--bg-panel)';
-                const sourceCellWash = sourceColor
-                  ? `color-mix(in srgb, ${sourceColor} 9%, ${stripeBase})`
-                  : undefined;
-                const targetCellWash = gaColor
-                  ? `color-mix(in srgb, ${gaColor} 9%, ${stripeBase})`
-                  : undefined;
-                const target = t.target_address;
-                // ∧ / ∨: a selected anchor later / earlier than this context row
-                // whose − / + window reaches it.
-                const railSigns = isContextRow && railParents.length > 0
-                  ? contextRailSigns(timeMs(t.timestamp), railParents, deltaBeforeMs, deltaAfterMs)
-                  : { before: false, after: false };
-                // Selection / zebra / context / rail-colour wash stays on the
-                // cells only — the icon rail is never covered by the row
-                // highlight. GA colour is not a row wash.
-                const cellsBackground = latest
-                  ? 'color-mix(in srgb, var(--accent-primary) 34%, transparent)'
-                  : selected
-                    ? 'color-mix(in srgb, var(--accent-primary) 16%, transparent)'
-                    : isContext
-                      ? (spContextWindow
-                        ? 'color-mix(in srgb, var(--warning, #f59e0b) 6%, transparent)'
-                        : 'color-mix(in srgb, var(--warning, #f59e0b) 12%, transparent)')
-                      : markColor
-                        ? `color-mix(in srgb, ${markColor} 9%, transparent)`
-                        : matchStripeAt[virtualRow.index] % 2 === 0 ? 'var(--bg-subtle)' : 'transparent';
-                // Rail tint: explicit mark wins (row colour, else grey). Else a
-                // mouse-selected row is treated as implicitly marked and reuses
-                // that row's selection wash. Changing selection never clears
-                // existing marks. Swatch fill stays empty unless a colour is set.
-                const railBackground = rowMarked
-                  ? (markColor
-                    ? `color-mix(in srgb, ${markColor} 34%, transparent)`
-                    : 'color-mix(in srgb, var(--text-dim) 28%, transparent)')
-                  : selected
-                    ? (latest
-                      ? 'color-mix(in srgb, var(--accent-primary) 34%, transparent)'
-                      : 'color-mix(in srgb, var(--accent-primary) 16%, transparent)')
-                    : undefined;
-                const railSignStyle: React.CSSProperties = {
-                  minHeight: 0,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  color: 'var(--text-dim)',
-                  fontSize: '0.7rem',
-                  fontVariantNumeric: 'tabular-nums',
-                  lineHeight: 1,
-                };
+                const expandedHeaderBandSize = expandedBodyGroup
+                  ? (virtualizer.measurementsCache[expandedBodyGroup.index]?.size
+                    ?? (expandedBodyGroup.isObergruppe ? 0 : rowHeightRef.current))
+                  : 0;
+                const expandedStickyBandBottom = stickInsetPx + expandedHeaderBandSize;
+                const rowUnderExpandedStickyBand = (start: number, size: number) => (
+                  showExpandedStickyClone
+                  && expandedHeaderBandSize > 0
+                  && rowsOverlapVerticalBand(
+                    stickInsetPx,
+                    expandedStickyBandBottom,
+                    start - viewTop,
+                    start - viewTop + size,
+                  )
+                );
                 return (
+                  <>
+                {expandedBodyGroup && !expandedBodyGroup.isObergruppe ? (
                   <div
-                    key={virtualRow.key}
-                    data-index={virtualRow.index}
-                    data-akey={key}
-                    onMouseDown={handleRowMouseDown}
-                    onClick={(e) => handleRowClick(e, key, virtualRow.index)}
-                    ref={virtualizer.measureElement}
+                    aria-hidden={!showExpandedStickyClone}
                     style={{
-                      // Use top (not transform) so position:sticky freeze
-                      // columns still stick to the horizontal scrollport —
-                      // a translateY ancestor creates a containing block and
-                      // lets frozen cells scroll away.
                       position: 'absolute',
-                      top: virtualRow.start,
+                      top: 0,
                       left: 0,
                       width: '100%',
-                      display: 'flex',
-                      borderBottom: '1px solid var(--border-color)',
-                      fontSize: '0.8125rem',
-                      // Height comes from the two-line cells (cellBox): equal for every row.
+                      height: '100%',
+                      pointerEvents: 'none',
+                      zIndex: FREEZE_RAIL_Z + 2,
+                      visibility: showExpandedStickyClone ? 'visible' : 'hidden',
                     }}
-                    title={isContext ? 'Unfiltered Time-Delta-Context — this telegram did not match the active filters' : undefined}
-                    className={`log-row${selected ? ' marked' : ''}${latest ? ' latest' : ''}${isContext ? ' context' : ''}${rowMarked ? ' row-marked' : ''}`}
-                    data-pack-flash={packFlash?.key === key ? String(packFlash.id) : undefined}
                   >
-                    {pinOutline.has(key) ? (
-                      <span
-                        key={pinOutline.get(key)}
-                        className={ROW_OUTLINE_FLASH_CLASS}
-                        data-pin-outline={pinOutline.get(key)}
-                        aria-hidden
-                      />
-                    ) : null}
-                    {/* Row icon rail (same width as header / QF / QI so columns line up).
-                        Click the rail (not the swatch): toggle the rail mark
-                        (whole selection when this row is selected). Selection
-                        alone tints the rail like the cells wash (implicit mark)
-                        without writing markedKeys. Centre swatch: colour;
-                        assigning marks (and clears) also cover the selection.
-                        ∧ / ∨ flag a context row that a selected row's − / +
-                        window reaches. */}
                     <div
-                      data-row-rail=""
-                      role="button"
-                      tabIndex={0}
-                      aria-pressed={rowMarked}
-                      title={rowMarked ? 'Unmark this message' : 'Mark this message'}
-                      onClick={e => handleRailMarkClick(e, key)}
-                      onKeyDown={e => {
-                        if (e.key !== 'Enter' && e.key !== ' ') return;
-                        e.preventDefault();
-                        handleRailMarkClick(e as unknown as React.MouseEvent, key);
-                      }}
+                      data-tt-group-sticky=""
+                      data-tt-stick-edge={groupStickAtBottom ? 'bottom' : 'top'}
                       style={{
-                        ...ROW_RAIL_STYLE,
-                        alignSelf: 'stretch',
-                        display: 'grid',
-                        gridTemplateRows: '1fr auto 1fr',
-                        cursor: 'pointer',
-                        ...freezeRailSticky(railBackground),
+                        position: 'sticky',
+                        ...(groupStickAtBottom
+                          ? { bottom: stickInsetPx }
+                          : { top: stickInsetPx }),
+                        pointerEvents: showExpandedStickyClone ? 'auto' : 'none',
+                        overflow: 'hidden',
+                        alignSelf: 'flex-start',
+                        width: '100%',
                       }}
                     >
-                      <div
-                        aria-label={railSigns.before ? 'A selected context anchor is after this row' : undefined}
-                        data-context-rail={railSigns.before ? 'before' : undefined}
-                        style={railSignStyle}
-                      >
-                        {railSigns.before ? '∧' : null}
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '0.15rem 0' }}>
-                        <button
-                          type="button"
-                          data-row-color=""
-                          aria-label={markColor ? 'Row colour' : 'Set row colour'}
-                          title={markColor
-                            ? 'Row colour — click for the next palette colour (Ctrl/Cmd-click clears colour and rail mark)'
-                            : 'Set a row colour (also sets the rail mark; Ctrl/Cmd-click clears)'}
-                          onClick={e => handleRailColorClick(e, key)}
-                          style={{
-                            width: 10,
-                            height: 10,
-                            flexShrink: 0,
-                            padding: 0,
-                            borderRadius: '50%',
-                            cursor: 'pointer',
-                            // Empty until a colour is chosen — mark tint lives on the rail, not the circle.
-                            background: markColor ?? 'transparent',
-                            border: markColor
-                              ? `1.5px solid ${markColor}`
-                              : '1.5px dashed var(--text-dim)',
-                            // Set colours stay full strength whether the row is marked or not.
-                            opacity: markColor ? 1 : 0.45,
-                          }}
-                        />
-                      </div>
-                      <div
-                        aria-label={railSigns.after ? 'A selected context anchor is before this row' : undefined}
-                        data-context-rail={railSigns.after ? 'after' : undefined}
-                        style={railSignStyle}
-                      >
-                        {railSigns.after ? '∨' : null}
-                      </div>
-                    </div>
-                    {/* Marked / latest / context / zebra wash — cells only, not the rail. */}
-                    <div
-                      data-row-cells=""
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        display: 'flex',
-                        alignSelf: 'stretch',
-                        background: cellsBackground,
-                        position: 'relative',
-                        // Sticky frozen cells: opaque base + row wash (see opaqueFreezeBackground).
-                        ['--tt-freeze-bg' as string]: opaqueFreezeBackground(
-                          cellsBackground === 'transparent' ? null : cellsBackground,
-                        ),
-                      }}
-                    >
-                      {packFlash?.key === key ? (
-                        <div
-                          key={packFlash.id}
-                          data-pack-flash-wash=""
-                          aria-hidden
-                          className="pack-row-flash-wash"
-                        />
-                      ) : null}
-                      <RowCells
-                        t={t}
-                        rowKey={key}
-                        blanked={(() => {
-                          if (repeatBlank.size === 0) return '';
-                          // Ascending → bottommost fully visible row keeps the
-                          // value; descending / unsorted → topmost fully visible.
-                          // That viewport edge stays filled when a run continues
-                          // past a clipped or scrolled-off neighbour.
-                          const suffixOf = (row: TelegramRow) => (
-                            isGroupRead(row)
-                              ? readOutcomeLabelSuffix(readOutcomes.get(readFollowKey(row)) ?? 'unanswered')
-                              : ''
-                          );
-                          const ids: ColId[] = [];
-                          for (const col of visibleCols) {
-                            if (!repeatBlank.has(col.id)) continue;
-                            const asc = columnSortsAscending(col);
-                            if (asc && virtualRow.index === bottomFullyVisible) continue;
-                            if (!asc && virtualRow.index === topFullyVisible) continue;
-                            const neighbor = asc
-                              ? telegramRows[virtualRow.index + 1]
-                              : telegramRows[virtualRow.index - 1];
-                            if (!neighbor) continue;
-                            const same = columnFirstLine(t, col.id, firstLineCtx, { typeSuffix: suffixOf(t) })
-                              === columnFirstLine(neighbor, col.id, firstLineCtx, { typeSuffix: suffixOf(neighbor) });
-                            if (same) ids.push(col.id);
-                          }
-                          return ids.join(',');
-                        })()}
-                        visibleCols={visibleCols}
-                        gridTemplate={gridTemplate}
-                        visibleColumns={visibleColumns}
-                        isContextRow={isContextRow}
-                        flaggedBefore={beforeSet.has(key) || (contextForAll && !contextKeys?.has(key))}
-                        flaggedAfter={afterSet.has(key) || (contextForAll && !contextKeys?.has(key))}
-                        deltaContextEnabled={deltaFlagsOn}
-                        deltaBeforeMs={deltaBeforeMs}
-                        deltaAfterMs={deltaAfterMs}
-                        timeSortAsc={timeSortAsc}
-                        projectByGa={projectByGa}
-                        sourceFiltered={filterSets.sources.has(t.source_address)}
-                        targetFiltered={filterSets.targets.has(target)}
-                        typeFiltered={filterSets.types.has(t.simplified_type || t.telegram_type)}
-                        dptFiltered={t.dpt_main != null && filterSets.dpts.has(dptKey(t.dpt_main, t.dpt_sub))}
-                        sourceFocused={focusedSourceSet.has(t.source_address)}
-                        targetFocused={!!target && focusedTargetSet.has(target)}
-                        sourceFocusFiltered={focusFilterSourceSet.has(t.source_address)}
-                        targetFocusFiltered={!!target && focusFilterTargetSet.has(target)}
-                        sourceVisualized={visualizedSourceSet.has(t.source_address)}
-                        targetVisualized={!!target && visualizedTargetSet.has(target)}
-                        sourceTargeted={targetSourceSet.has(t.source_address)}
-                        targetTargeted={!!target && targetTargetSet.has(target)}
-                        answered={isGroupRead(t) && readHasLaterResponse(gaReadIndex, t)}
-                        readOutcome={isGroupRead(t)
-                          ? (readOutcomes.get(readFollowKey(t)) ?? 'unanswered')
-                          : null}
-                        hasQuickTarget={onQuickTarget != null}
-                        hasRowFocus={onRowFocus != null}
-                        hasRowFocusFilter={onRowFocusFilter != null}
-                        canSend={!!canSend}
-                        panelMatched={Boolean(target && sendPanelAddresses?.has(target))}
-                        jobActive={Boolean(target && activeSendJobAddresses?.has(target))}
-                        latestTelegram={latestTelegram}
-                        lineOrders={lineOrders}
-                        timeFacets={timeFacets}
-                        onTimeFacetsChange={setTimeFacets}
-                        valueFacets={valueFacets}
-                        onValueFacetsChange={setValueFacets}
-                        onToggleLineOrder={toggleLineOrder}
-                        actions={rowActions}
-                        sourceCellWash={sourceCellWash}
-                        targetCellWash={targetCellWash}
-                        freezeLeftByColId={freezeLefts.leftPxByColId}
-                        colWidthPxById={colWidthPxById}
-                        contentPadXPx={contentPadding ? CONTENT_PAD_X_REM * 16 * 2 : 0}
-                      />
+                      {renderBodyGroupRow(expandedBodyGroup.row, {
+                        stripeParity: expandedBodyGroup.index,
+                        sticky: true,
+                      })}
                     </div>
                   </div>
+                ) : null}
+                {virtualItems.map((virtualRow) => {
+                const flat = virtualFlatRows?.[virtualRow.index];
+                if (flat?.kind === 'group' || flat?.kind === 'mixHeader') {
+                  // Obergruppe: header-only — zero-height slot in the list.
+                  if (flat.kind === 'group' && isBodyAllQfPath(flat.path)) {
+                    return (
+                      <div
+                        key={String(virtualRow.key)}
+                        data-index={virtualRow.index}
+                        ref={virtualizer.measureElement}
+                        aria-hidden
+                        style={{
+                          position: 'absolute',
+                          top: virtualRow.start,
+                          left: 0,
+                          width: '100%',
+                          height: 0,
+                          overflow: 'hidden',
+                          pointerEvents: 'none',
+                        }}
+                      />
+                    );
+                  }
+                  const isExpandedHeldSlot = flat.kind === 'group'
+                    && expandedStickyClonePathId != null
+                    && serializeGroupPath(flat.path) === expandedStickyClonePathId;
+                  const isStickySlot = isExpandedHeldSlot;
+                  return (
+                    <React.Fragment key={String(virtualRow.key)}>
+                      {renderBodyGroupRow(flat, {
+                        stripeParity: virtualRow.index,
+                        dataIndex: virtualRow.index,
+                        rowRef: virtualizer.measureElement,
+                        inertPlaceholder: isStickySlot,
+                        valueBlankUnderExpandedSticky: showExpandedStickyClone
+                          && !isStickySlot
+                          && serializeGroupPath(flat.path) !== expandedStickyClonePathId
+                          && rowUnderExpandedStickyBand(
+                            virtualRow.start,
+                            virtualRow.size,
+                          ),
+                        style: {
+                          // Same top positioning as telegram rows (not transform)
+                          // so sticky freeze columns keep working. Shell height is
+                          // ROW_SHELL_H (same as TG); measure that pitch.
+                          position: 'absolute',
+                          top: virtualRow.start,
+                          left: 0,
+                          width: '100%',
+                          ...(isStickySlot ? { height: virtualRow.size } : null),
+                        },
+                      })}
+                    </React.Fragment>
+                  );
+                }
+                let t: TelegramRow | undefined;
+                if (flat?.kind === 'telegram') {
+                  const id = telegramGroupIdentity(flat.telegram);
+                  t = telegramRowByIdentity.get(id)
+                    ?? ({
+                      ...(groupView.rowByIdentity.get(id) ?? flat.telegram),
+                      deltaMs: null,
+                      deltaStr: null,
+                      deltaNextStr: null,
+                    } as TelegramRow);
+                } else {
+                  t = flatRows[virtualRow.index];
+                }
+                if (!t) return null;
+                // Wertsuppression: never under an Obergruppe mix. Under a normal
+                // (Unter)gruppe every groupable column is carried by the group
+                // header — blank those on telegrams when their repeat-blank is on.
+                const blanked = (() => {
+                  const underExpandedSticky = rowUnderExpandedStickyBand(
+                    virtualRow.start,
+                    virtualRow.size,
+                  );
+                  const stickyValueBlank = underExpandedSticky ? ['value'] as ColId[] : [];
+                  if (repeatBlank.size === 0) {
+                    return stickyValueBlank.join(',');
+                  }
+                  const groupPath = flat?.kind === 'telegram' ? flat.path : undefined;
+                  if (groupPath && isBodyAllQfPath(groupPath)) return '';
+                  const suffixOf = (row: TelegramRow) => (
+                    isGroupRead(row)
+                      ? readOutcomeLabelSuffix(readOutcomes.get(readFollowKey(row)) ?? 'unanswered')
+                      : ''
+                  );
+                  const ids: ColId[] = [];
+                  const headerBlank = new Set<ColId>();
+                  if (groupPath) {
+                    for (const colId of bodyGroupBlankColumns(groupPath)) {
+                      if (!repeatBlank.has(colId as ColId)) continue;
+                      ids.push(colId as ColId);
+                      headerBlank.add(colId as ColId);
+                    }
+                  }
+                  for (const col of visibleCols) {
+                    if (!repeatBlank.has(col.id)) continue;
+                    if (headerBlank.has(col.id)) continue;
+                    const asc = columnSortsAscending(col);
+                    if (asc && virtualRow.index === bottomFullyVisible) continue;
+                    if (!asc && virtualRow.index === topFullyVisible) continue;
+                    const neighbor = telegramAtVirtualIndex(
+                      asc ? virtualRow.index + 1 : virtualRow.index - 1,
+                    );
+                    if (!neighbor) continue;
+                    const same = columnFirstLine(t, col.id, firstLineCtx, { typeSuffix: suffixOf(t) })
+                      === columnFirstLine(neighbor, col.id, firstLineCtx, { typeSuffix: suffixOf(neighbor) });
+                    if (same) ids.push(col.id);
+                  }
+                  for (const id of stickyValueBlank) {
+                    if (!ids.includes(id)) ids.push(id);
+                  }
+                  return ids.join(',');
+                })();
+                return (
+                  <React.Fragment key={virtualRow.key}>
+                    {renderTelegramLogRow(t, {
+                      listIndex: virtualRow.index,
+                      blanked,
+                      dataIndex: virtualRow.index,
+                      rowRef: virtualizer.measureElement,
+                      interactiveIndex: virtualRow.index,
+                      groupPath: flat?.kind === 'telegram' ? flat.path : undefined,
+                      subgroupFoldParentPath: flat?.kind === 'telegram'
+                        ? flat.subgroupFoldParentPath
+                        : undefined,
+                      style: {
+                        position: 'absolute',
+                        top: virtualRow.start,
+                        left: 0,
+                        width: '100%',
+                      },
+                    })}
+                  </React.Fragment>
                 );
-              });
+              })}
+                  </>
+                );
               })()}
             </div>
             {liveEdge === 'top' && oppositeSpacerPx > 0 && (
@@ -8161,6 +10741,7 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
         />
       </div>
       </div>
+      )}
       </SendToGaHost>
       <div
         ref={focusFrameRef}
@@ -8169,12 +10750,42 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
         data-seam-left={focusFrameSeamLeft ? '' : undefined}
         aria-hidden
       />
+      {/* Orange floor on QF (or col-header Focus) — independent of the cyan
+          QI ceiling on the column header; both can show at once. */}
       {statusRuleIsOrange && statusRuleFadeTop != null && (
         <div
           aria-hidden
           data-status-rule-fade=""
           style={filterStatusRuleFadeStyle(statusRuleFadeTop)}
         />
+      )}
+      {/* Cyan right edge: from list bottom up to the horizontal grouping ceiling.
+          Above overview/scrollbar so the 1px rule stays visible at the pane edge. */}
+      {groupingSeamActive && groupRightSeamTop != null && (
+        <>
+          <div
+            aria-hidden
+            data-tt-group-right-seam=""
+            style={{
+              position: 'absolute',
+              right: 0,
+              top: groupRightSeamTop,
+              bottom: 0,
+              width: filterStatusSeamThickness(WATCHBOARD_SEAM),
+              background: filterStatusSeamFill(WATCHBOARD_SEAM),
+              pointerEvents: 'none',
+              zIndex: 17,
+            }}
+          />
+          <div
+            aria-hidden
+            data-tt-group-right-seam-fade=""
+            style={{
+              ...watchboardStatusSeamFadeStyle(groupRightSeamTop),
+              zIndex: 17,
+            }}
+          />
+        </>
       )}
       {columnSettingsOpen && (
         <ColumnSettingsDialog
@@ -8187,6 +10798,11 @@ const TelegramTableImpl: React.FC<TelegramTableProps> = ({
           onColumnSeparatorsChange={persistColumnSeparators}
           contentPadding={contentPadding}
           onContentPaddingChange={persistContentPadding}
+          groupExpandMode={effectiveExpandMode}
+          onGroupExpandModeChange={mode => {
+            setInternalExpandMode(mode);
+            onColumnLayoutChange?.({ groupExpandMode: mode });
+          }}
           pos={columnSettingsPos}
           onPosChange={setColumnSettingsPos}
           boundsEl={tableRootRef.current}
@@ -8231,6 +10847,12 @@ style.textContent = `
   .log-row {
     user-select: none;
   }
+  /* Group chrome must stack flush — no residual border/margin as a separator. */
+  [data-tt-group-row],
+  [data-tt-group-mix] {
+    margin: 0;
+    border: none;
+  }
 
   /* Hover wash on cells only (same surface as selection / zebra / mark washes). */
   .log-row:hover [data-row-cells]::before {
@@ -8239,6 +10861,35 @@ style.textContent = `
     inset: 0;
     background: var(--bg-hover);
     pointer-events: none;
+  }
+
+  /* Cyan grouping seam = shared-band height resize (row-resize). */
+  .tt-band-resize-handle {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: -4px;
+    height: 9px;
+    cursor: row-resize;
+    z-index: 6;
+    user-select: none;
+    touch-action: none;
+  }
+  .tt-band-resize-handle::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 3px;
+    height: 2px;
+    background: var(--status-watchboard, #06b6d4);
+    opacity: 0;
+    transition: opacity 0.15s;
+    pointer-events: none;
+  }
+  .tt-band-resize-handle:hover::after,
+  .tt-band-resize-handle.dragging::after {
+    opacity: 0.85;
   }
 
   .list-sb-overview {
@@ -8371,6 +11022,19 @@ style.textContent = `
   .log-row.row-marked .quick-target-btn:not(.active),
   .log-row.row-marked .quick-focus-btn:not(.active) {
     opacity: 0.6;
+  }
+
+  /* Band TIME goto: always on group headers; leaf TGs on hover or selection. */
+  [data-tt-band-telegram] [data-tt-group-goto] {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.12s ease;
+  }
+  [data-tt-band-telegram]:hover [data-tt-group-goto],
+  [data-tt-band-telegram].marked [data-tt-group-goto],
+  [data-tt-group-row] [data-tt-group-goto] {
+    opacity: 1;
+    pointer-events: auto;
   }
 
   /* .quick-send-btn look lives in index.css (shared with Filter / Focus / overlays). */
@@ -8648,6 +11312,50 @@ style.textContent = `
   .sort-header[data-repeat-blank] {
     text-decoration: underline dotted var(--accent-primary);
     text-underline-offset: 0.18em;
+  }
+
+  /* Group row: column that defines the group key (Oberbegriff) — wash + weight. */
+  [data-tt-group-key] {
+    font-weight: 600;
+  }
+  [data-tt-group-key] > .tt-cell {
+    background: transparent;
+    height: 100%;
+    box-sizing: border-box;
+  }
+  [data-tt-group-key] [data-tt-cell-line],
+  [data-tt-group-key] .mono-addr {
+    font-weight: 600;
+  }
+
+  /* Obergruppe: same text colours as column-header labels. */
+  [data-tt-obergruppe-header] .tt-time,
+  [data-tt-obergruppe-header] .tt-addr,
+  [data-tt-obergruppe-header] .tt-type,
+  [data-tt-obergruppe-header] .tt-dpt-key,
+  [data-tt-obergruppe-header] .tt-value,
+  [data-tt-obergruppe-header] .tt-delta,
+  [data-tt-obergruppe-header] .tt-subtitle,
+  [data-tt-obergruppe-header] .mono-addr,
+  [data-tt-obergruppe] .tt-time,
+  [data-tt-obergruppe] .tt-addr,
+  [data-tt-obergruppe] .tt-type,
+  [data-tt-obergruppe] .tt-dpt-key,
+  [data-tt-obergruppe] .tt-value,
+  [data-tt-obergruppe] .tt-delta,
+  [data-tt-obergruppe] .tt-subtitle,
+  [data-tt-obergruppe] .mono-addr {
+    color: var(--text-main);
+    font-weight: 700;
+  }
+  [data-tt-obergruppe-header] .tt-time-date,
+  [data-tt-obergruppe-header] .tt-value-unit,
+  [data-tt-obergruppe-header] .raw-badge,
+  [data-tt-obergruppe] .tt-time-date,
+  [data-tt-obergruppe] .tt-value-unit,
+  [data-tt-obergruppe] .raw-badge {
+    color: var(--text-dim);
+    font-weight: 500;
   }
 
   .header-col.drag-source {

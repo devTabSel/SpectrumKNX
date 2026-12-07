@@ -530,6 +530,33 @@ test('mousedown anywhere in the TT auto-pauses live-following', () => {
   expect(onListFollowChange).not.toHaveBeenCalled();
 });
 
+test('mousedown auto-pauses when parent re-enabled follow without the edge latch', () => {
+  // Status-pill Alt / jumpToLiveResume can set listFollow before jumpToLive
+  // claims atEdge — mousedown must still auto-pause.
+  const onListFollowChange = vi.fn();
+  const props = {
+    telegrams: makeList(6, 5),
+    visibleColumns,
+    sortConfig,
+    onSort: vi.fn(),
+    activeFilters: DEFAULT_FILTERS,
+    onQuickFilter: vi.fn(),
+    onQuickVisualize: vi.fn(),
+    onListFollowChange,
+  };
+  const { container, rerender } = render(
+    <TelegramTable {...props} listFollow />,
+  );
+  const root = container.querySelector('[data-telegram-table]') as HTMLElement;
+  fireEvent.mouseDown(root, { button: 0 });
+  onListFollowChange.mockClear();
+
+  rerender(<TelegramTable {...props} listFollow={false} />);
+  rerender(<TelegramTable {...props} listFollow />);
+  fireEvent.mouseDown(root, { button: 0 });
+  expect(onListFollowChange).toHaveBeenCalledWith(false);
+});
+
 test('after unfollow, scroll while still at the live edge does not re-enable follow', () => {
   const onListFollowChange = vi.fn();
   const { container, rerender } = render(
@@ -1704,10 +1731,65 @@ test('multi-level sort (#311): a numbered badge marks each explicit level beyond
     />,
   );
 
-  const sourceHeader = screen.getByText('Source').closest('button')!;
-  const targetHeader = screen.getByText('Target').closest('button')!;
-  expect(sourceHeader).toHaveTextContent('1');
-  expect(targetHeader).toHaveTextContent('2');
+  // Badge is a sibling of the sort-header button, not nested inside it.
+  const sourceWrap = screen.getByText('Source').closest('button')!.parentElement!;
+  const targetWrap = screen.getByText('Target').closest('button')!.parentElement!;
+  expect(sourceWrap.querySelector('.tt-sort-level-badge')).toHaveTextContent('1');
+  expect(targetWrap.querySelector('.tt-sort-level-badge')).toHaveTextContent('2');
+});
+
+test('group mode: implicit group-key primary is omitted from sort-level badges', () => {
+  const grouped: SortConfig = [
+    { key: 'target_address', direction: 'asc' },
+    { key: 'timestamp', direction: 'desc' },
+  ];
+  render(
+    <TelegramTable
+      telegrams={makeList(3, 2)}
+      visibleColumns={visibleColumns}
+      sortConfig={grouped}
+      groupDepth={1}
+      onGroupDepthChange={vi.fn()}
+      onSort={vi.fn()}
+      onSortConfig={vi.fn()}
+      activeFilters={DEFAULT_FILTERS}
+      onQuickFilter={vi.fn()}
+      onQuickVisualize={vi.fn()}
+    />,
+  );
+
+  const targetWrap = screen.getByText('Target').closest('button')!.parentElement!;
+  const timeWrap = screen.getByText('Time').closest('button')!.parentElement!;
+  expect(targetWrap.querySelector('.tt-sort-level-badge')).toBeNull();
+  expect(timeWrap.querySelector('.tt-sort-level-badge')).toBeNull();
+});
+
+test('grouping does not rewrite the sort and records the key column', () => {
+  const onSortConfig = vi.fn();
+  const onSort = vi.fn();
+  const onGroupDepthChange = vi.fn();
+  const onGroupKeyChange = vi.fn();
+  render(
+    <TelegramTable
+      telegrams={makeList(3, 2)}
+      visibleColumns={visibleColumns}
+      sortConfig={sortConfig}
+      onSort={onSort}
+      onSortConfig={onSortConfig}
+      groupDepth={0}
+      onGroupDepthChange={onGroupDepthChange}
+      onGroupKeyChange={onGroupKeyChange}
+      activeFilters={DEFAULT_FILTERS}
+      onQuickFilter={vi.fn()}
+      onQuickVisualize={vi.fn()}
+    />,
+  );
+
+  fireEvent.click(screen.getByRole('button', { name: 'Group the telegram list by Source' }));
+  expect(onSortConfig).not.toHaveBeenCalled();
+  expect(onSort).not.toHaveBeenCalled();
+  expect(onGroupKeyChange).toHaveBeenCalledWith('source_address');
+  expect(onGroupDepthChange).toHaveBeenCalledWith(1);
 });
 
 test('delta column (#311): stays visible when sorted by a non-time column', () => {
@@ -1849,8 +1931,8 @@ test('quick info bar shows per-minute peak and trough rates in the delta column'
   expect(screen.getByTitle(/Most telegrams within one hour/)).toBeInTheDocument();
   // Δt facet: one clock per row. Lowest gap on top, highest below.
   fireEvent.click(perHour[0]!);
-  expect(screen.getAllByText('Δ 00:10.000')).toHaveLength(1);
-  expect(screen.getAllByText('Δ 01:00.000')).toHaveLength(1);
+  expect(screen.getAllByText('+ 00:10.000')).toHaveLength(1);
+  expect(screen.getAllByText('+ 01:00.000')).toHaveLength(1);
   expect(screen.getByTitle(/Lowest Δt in the current view/)).toBeInTheDocument();
   expect(screen.getByTitle(/Highest Δt in the current view/)).toBeInTheDocument();
 });

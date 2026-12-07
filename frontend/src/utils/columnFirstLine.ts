@@ -175,3 +175,40 @@ export function columnCellLineTexts(
     }
   }
 }
+
+/** Trim + drop NBSP-only / empty cell-line text. */
+function nonemptyLineText(raw: string): string | null {
+  const t = raw.replace(/\u00a0/g, ' ').trim();
+  return t ? t : null;
+}
+
+/**
+ * Unique non-blank texts from the two cell lines (order preserved).
+ * Used by band group key cells to cycle the Oberbegriff second line.
+ */
+export function columnCellLineUnion(
+  row: ColumnLineRow,
+  column: RepeatBlankColumn,
+  ctx: ColumnFirstLineContext,
+  opts?: { typeSuffix?: string },
+): string[] {
+  const [a, b] = columnCellLineTexts(row, column, ctx, opts);
+  const out: string[] = [];
+  for (const raw of [a, b]) {
+    const t = nonemptyLineText(raw);
+    if (t && !out.includes(t)) out.push(t);
+  }
+  return out;
+}
+
+/** Index of `preferred` in a line union, or 0 when missing / empty. */
+export function columnCellLineUnionIndex(
+  options: readonly string[],
+  preferred: string | null | undefined,
+): number {
+  if (options.length === 0) return 0;
+  const t = preferred != null ? nonemptyLineText(preferred) : null;
+  if (!t) return 0;
+  const i = options.indexOf(t);
+  return i >= 0 ? i : 0;
+}

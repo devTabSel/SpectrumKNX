@@ -56,7 +56,7 @@ import { useMonitorCatalog } from './hooks/useMonitorCatalog';
 import { useDebouncedEffect } from './hooks/useDebouncedEffect';
 import { MonitorTargetNameContext } from './components/monitorTargetContext';
 import { DeviceStatusOverlay } from './components/DeviceStatusOverlay';
-import { TelegramTable, type SortKey, type ListGotoRequest } from './components/TelegramTable';
+import { TelegramTable, type SortKey, type SortConfig, type ListGotoRequest } from './components/TelegramTable';
 import { ViewDeleteButton } from './components/ViewDeleteButton';
 import { anchorKey } from './utils/anchorKey';
 import {
@@ -1115,9 +1115,11 @@ function App() {
   // rest in as the user scrolls toward the live edge. Empty buffer ("No data
   // available") locks Paused automatically (same as clear). Resume via the
   // newer pill while auto-paused, Ctrl-click on that pill while manually
-  // paused, or an auto edge-flush / follow-while-auto. A plain pill click
-  // keeps manual pause and publishes the backlog so the view can land on the
-  // newest telegram.
+  // paused, Alt on the status-pill Play/Pause (mix buffer + live-follow), or
+  // an auto edge-flush / follow-while-auto. Ctrl on the status-pill mixes the
+  // pause buffer and jumps the view to now() without enabling live-follow.
+  // A plain newer-pill click keeps manual pause and publishes the backlog so
+  // the view can land on the newest telegram.
   const bufferEmpty = liveTelegrams.length === 0;
   const togglePause = () => {
     if (bufferEmpty) return;
@@ -1172,6 +1174,34 @@ function App() {
     setCachePaused(false);
     setListFollow(true);
   }, [setCachePaused, setListFollow]);
+
+  /** Bumps list + visu catch-up (newest TG / TB right edge) after a mix/live. */
+  const [liveCatchUpSeq, setLiveCatchUpSeq] = useState(0);
+  /** Companion to liveCatchUpSeq: whether that bump should enable live-follow. */
+  const [liveCatchUpGoLive, setLiveCatchUpGoLive] = useState(false);
+
+  /**
+   * Status-pill modifier click: mix the pause buffer into the published view
+   * and jump list + TimeBrush to now(). Ctrl/Cmd stays paused (no live-follow);
+   * Alt also resumes Play + follow.
+   */
+  const mixPauseBufferToNow = useCallback((opts?: { goLive?: boolean }) => {
+    if (bufferEmpty) return;
+    const goLive = !!opts?.goLive;
+    if (pauseMode !== 'playing') flushPauseBacklog();
+    if (goLive) {
+      jumpToLiveResume();
+    } else if (pauseMode !== 'playing') {
+      // Stay frozen; keep follow off so auto does not promote to playing.
+      setListFollow(false);
+    }
+    applyListAnchorKey(null);
+    setLiveCatchUpGoLive(goLive);
+    setLiveCatchUpSeq(s => s + 1);
+  }, [
+    bufferEmpty, pauseMode, flushPauseBacklog, jumpToLiveResume,
+    setListFollow, applyListAnchorKey,
+  ]);
 
   // Visualization catch-up (FF on the TimeBrush right handle):
   // Manual: publish the whole pause backlog while staying manually paused
@@ -1397,6 +1427,15 @@ function App() {
       const next = toggleSortLevel(prev, key, !!opts?.additive);
       // Keep the legacy global pref in step with the fixed list so History
       // (which still reads that pref) and older builds stay coherent.
+      if (listCtxId === FIXED_LIST_ID) writeSortConfigPref(next);
+      return next;
+    });
+  }, [setSortConfig, listCtxId]);
+
+  /** Full sort replace — restore ungrouped sort after leaving group mode. */
+  const handleSortConfig = useCallback((config: SortConfig) => {
+    setSortConfig(() => {
+      const next = config.map(l => ({ key: l.key, direction: l.direction }));
       if (listCtxId === FIXED_LIST_ID) writeSortConfigPref(next);
       return next;
     });
@@ -1850,6 +1889,27 @@ function App() {
     sourceFocusOn, targetFocusOn, focusFilterDevices, focusFilterGas,
   ]);
 
+  /**
+   * Shared-band source: SP + Focus + marks, never body Quick Filter.
+   * Patterns are cleared so QF cannot affect membership even via side paths.
+   * QI L3 band search is applied inside TelegramTable on top of this list.
+   */
+  const bandVisibleOpts = useMemo(() => ({
+    filterSets: visibleOpts.filterSets,
+    activeFilters: visibleOpts.activeFilters,
+    filtersEnabled: visibleOpts.filtersEnabled,
+    quickFilterOpen: false as const,
+    quickFilterEnabled: false as const,
+    quickPatterns: {},
+    quickColumnEnabled: visibleOpts.quickColumnEnabled,
+    flaggedBeforeKeys: visibleOpts.flaggedBeforeKeys,
+    flaggedAfterKeys: visibleOpts.flaggedAfterKeys,
+    contextForAllMatches: visibleOpts.contextForAllMatches,
+    markReasons: visibleOpts.markReasons,
+    focusSources: visibleOpts.focusSources,
+    focusTargets: visibleOpts.focusTargets,
+  }), [visibleOpts]);
+
   // List, Visualization and Last Seen share the header band (Filter, status
   // pill, Focus) and the side panes. Statistics and Building do not.
   const showFilterPane = isMonitorOpen && isFilterOpen;
@@ -1867,6 +1927,15 @@ function App() {
   // eslint-disable-next-line react-hooks/refs
   liveViewRef.current = liveView;
   const filteredLiveTelegrams = liveView.items;
+
+  const bandLiveViewRef = useRef<LiveTelegramView | null>(null);
+  // eslint-disable-next-line react-hooks/refs
+  const bandLiveView = deriveLiveTelegramView(
+    bandLiveViewRef.current, liveTelegrams, sortConfig, bandVisibleOpts, false,
+  );
+  // eslint-disable-next-line react-hooks/refs
+  bandLiveViewRef.current = bandLiveView;
+  const bandLiveTelegrams = bandLiveView.items;
   // Keys of rows shown only as unfiltered context around a match/flag (#343).
   const contextTelegramKeys = liveView.contextKeys;
   // Focus lists SP+QF matches only — not Δt-context, force-included marks, or
@@ -2264,19 +2333,36 @@ function App() {
             History/WS errors replace Play/Pause with the error affordance. */}
         <button
           className="icon-button"
-          onClick={() => {
+          onClick={e => {
             if (rateErrorActive) {
               openWorkspaceSettings();
               return;
             }
+            if (e.altKey) {
+              mixPauseBufferToNow({ goLive: true });
+              return;
+            }
+            if (e.ctrlKey || e.metaKey) {
+              mixPauseBufferToNow();
+              return;
+            }
             togglePause();
           }}
+          aria-label={
+            historyLoadError
+              ? 'History load error'
+              : !isConnected
+                ? 'WebSocket offline'
+                : pauseTitle
+          }
           title={
             historyLoadError
               ? `${historyLoadError}. Click to open settings.`
               : !isConnected
                 ? 'WebSocket offline. Click to open settings.'
-                : pauseTitle
+                : pauseMode === 'playing'
+                  ? `${pauseTitle} · Ctrl jumps to newest and pins the TimeBrush live edge · Alt also enables live-follow`
+                  : `${pauseTitle} · Ctrl mixes the pause buffer and jumps to now (stay paused) · Alt also enables live-follow`
           }
           disabled={!rateErrorActive && bufferEmpty}
           style={{
@@ -3461,6 +3547,8 @@ function App() {
                     contextKeys={contextTelegramKeys}
                     isManualPause={pauseMode === 'manual'}
                     onCatchUp={catchUpVisualization}
+                    liveCatchUpRequest={liveCatchUpSeq}
+                    liveCatchUpGoLive={liveCatchUpGoLive}
                     pausedTelegrams={pausedTelegrams}
                     filterOptions={filterOptions}
                     building={building}
@@ -3548,6 +3636,7 @@ function App() {
                     onColumnLayoutChange={handleColumnLayoutChange}
                     viewDeleteControl={viewDeleteControl}
                     telegrams={filteredLiveTelegrams}
+                    bandTelegrams={bandLiveTelegrams}
                     readPhaseTelegrams={ingestedTelegrams}
                     pausedTelegrams={pausedTelegrams}
                     filtersEnabled={filtersEnabled}
@@ -3555,6 +3644,21 @@ function App() {
                     onToggleColumn={toggleColumn}
                     sortConfig={sortConfig}
                     onSort={handleSort}
+                    onSortConfig={handleSortConfig}
+                    groupDepth={listCtx.groupDepth ?? 0}
+                    onGroupDepthChange={depth => patchList(listCtxId, l => ({ ...l, groupDepth: depth }))}
+                    groupKey={listCtx.groupKey ?? null}
+                    onGroupKeyChange={key => patchList(listCtxId, l => ({ ...l, groupKey: key }))}
+                    groupPins={listCtx.groupPins ?? []}
+                    onGroupPinsChange={pins => patchList(listCtxId, l => ({ ...l, groupPins: pins }))}
+                    groupPinColors={listCtx.groupPinColors ?? {}}
+                    onGroupPinColorsChange={colors => patchList(listCtxId, l => ({ ...l, groupPinColors: colors }))}
+                    groupCollapsed={listCtx.groupCollapsed ?? []}
+                    onGroupCollapsedChange={paths => patchList(listCtxId, l => ({ ...l, groupCollapsed: paths }))}
+                    bandCollapsed={listCtx.bandCollapsed ?? []}
+                    onBandCollapsedChange={paths => patchList(listCtxId, l => ({ ...l, bandCollapsed: paths }))}
+                    groupLeafLimit={listCtx.columnConfig.groupLeafLimit}
+                    groupExpandMode={listCtx.columnConfig.groupExpandMode}
                     activeFilters={listTableFilters}
                     filterIconFilters={telegramListFilterIcons}
                     onQuickFilter={handleQuickFilter}
@@ -3599,6 +3703,8 @@ function App() {
                     onPauseFlush={flushPauseBuffer}
                     onPauseReveal={revealPauseBuffer}
                     onJumpToLive={jumpToLiveResume}
+                    liveCatchUpRequest={liveCatchUpSeq}
+                    liveCatchUpGoLive={liveCatchUpGoLive}
                     listAnchorKey={listAnchorKey}
                     listAnchorOffset={listAnchorOffset}
                     onListAnchorKeyChange={handleListAnchorKeyChange}

@@ -37,9 +37,11 @@ export function removeRecentList(storageKey: string, value: string): string[] {
   return next;
 }
 
-/** Storage key for a Quick Filter bar cell. */
-export function qfRecentKey(column: string, row: 'top' | 'bottom'): string {
-  return `spectrumknx-recent-qf-${column}-${row}`;
+/** Storage key for a Quick Filter bar cell, or QI L3 group-band search. */
+export function qfRecentKey(column: string, row: 'top' | 'bottom' | 'band'): string {
+  return row === 'band'
+    ? `spectrumknx-recent-qi-band-${column}`
+    : `spectrumknx-recent-qf-${column}-${row}`;
 }
 
 /** Storage key for the Go-to-time field in the telegram list. */

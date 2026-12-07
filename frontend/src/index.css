@@ -37,6 +37,10 @@
   --tt-incoming: #38bdf8;
   --tt-outgoing: #fb923c;
   --info: #3b82f6;
+  /* Telegram-list band group headers (pins / `@col`) — unused elsewhere. */
+  --status-group: #94a3b8;
+  /* Watchboard Focus seam / wash (cyan). */
+  --status-watchboard: #06b6d4;
   /* Native form controls (date picker icon, select popup) follow the theme (#438) */
   --native-scheme: dark;
 
@@ -710,6 +714,14 @@ textarea::placeholder {
 .legend-ga-actions .quick-target-btn.active {
   opacity: 1;
   color: var(--accent-primary);
+}
+/* Selected strip covers the GA name; the glyphs stay solid, not faded. */
+.legend-ga-actions[data-legend-actions-cover] .quick-focus-btn,
+.legend-ga-actions[data-legend-actions-cover] .quick-filter-btn,
+.legend-ga-actions[data-legend-actions-cover] .quick-visualize-btn,
+.legend-ga-actions[data-legend-actions-cover] .quick-target-btn,
+.legend-ga-actions[data-legend-actions-cover] .quick-send-btn {
+  opacity: 1;
 }
 .legend-ga-actions .quick-focus-btn:hover,
 .legend-ga-actions .quick-filter-btn:hover,

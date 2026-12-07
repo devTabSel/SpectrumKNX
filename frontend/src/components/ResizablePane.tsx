@@ -40,17 +40,28 @@ export function isFilterStatusSeamOrange(color: string): boolean {
   return color === WARNING_SEAM;
 }
 
+export type FilterStatusSeamFadeDirection = 'right' | 'left' | 'bottom' | 'top';
+
 /**
  * Near-log wash that continues a 1px hard rule — must not start at full
- * `--warning` or the hard border + fade read as two parallel lines.
+ * solid or the hard border + fade read as two parallel lines.
  */
-export function filterStatusSeamFadeGradient(direction: 'right' | 'bottom'): string {
-  return `linear-gradient(to ${direction}, rgba(${WARNING_RGB}, 0.42) 0%, rgba(${WARNING_RGB}, 0.16) 10%, rgba(${WARNING_RGB}, 0.06) 28%, rgba(${WARNING_RGB}, 0.02) 55%, transparent 100%)`;
+export function filterStatusSeamFadeGradient(
+  direction: FilterStatusSeamFadeDirection,
+  rgb: string = WARNING_RGB,
+): string {
+  return `linear-gradient(to ${direction}, rgba(${rgb}, 0.42) 0%, rgba(${rgb}, 0.16) 10%, rgba(${rgb}, 0.06) 28%, rgba(${rgb}, 0.02) 55%, transparent 100%)`;
 }
 
 const SEAM_FADE_RIGHT = filterStatusSeamFadeGradient('right');
 const SEAM_FADE_BOTTOM = filterStatusSeamFadeGradient('bottom');
 const RULE_FADE_BOTTOM = `linear-gradient(to bottom, ${WARNING_SEAM} 0px, ${WARNING_SEAM} 1px, rgba(${WARNING_RGB}, 0.42) 1px, rgba(${WARNING_RGB}, 0.16) calc(1px + 10%), rgba(${WARNING_RGB}, 0.06) calc(1px + 28%), rgba(${WARNING_RGB}, 0.02) calc(1px + 55%), transparent 100%)`;
+
+/** Watchboard ceiling seam (Focus works up to here). Cool accent, not warning orange. */
+export const WATCHBOARD_SEAM = 'var(--status-watchboard, #06b6d4)';
+/** `#06b6d4` — fixed rgba stops matching default `--status-watchboard`. */
+const WATCHBOARD_RGB = '6, 182, 212';
+const RULE_FADE_TOP_WATCHBOARD = `linear-gradient(to top, ${WATCHBOARD_SEAM} 0px, ${WATCHBOARD_SEAM} 1px, rgba(${WATCHBOARD_RGB}, 0.42) 1px, rgba(${WATCHBOARD_RGB}, 0.16) calc(1px + 10%), rgba(${WATCHBOARD_RGB}, 0.06) calc(1px + 28%), rgba(${WATCHBOARD_RGB}, 0.02) calc(1px + 55%), transparent 100%)`;
 
 /** Hard status edge is always a solid 1px token — never a wide gradient strip. */
 export function filterStatusSeamFill(color: string): string {
@@ -93,6 +104,63 @@ export function filterStatusRuleFadeStyle(topPx: number): React.CSSProperties {
     top: topPx - 1,
     height: FILTER_STATUS_SEAM_FADE_PX + 1,
     background: RULE_FADE_BOTTOM,
+    pointerEvents: 'none',
+    zIndex: PANE_SEAM_Z,
+    transform: 'translateZ(0)',
+    contain: 'paint',
+  };
+}
+
+/**
+ * Grouping / Watchboard ceiling: 1px hard rule + wash upward.
+ * `topPx` is the outer top of the bar the seam sits on (e.g. column header).
+ */
+export function watchboardStatusRuleFadeStyle(topPx: number): React.CSSProperties {
+  return {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    top: topPx - FILTER_STATUS_SEAM_FADE_PX,
+    height: FILTER_STATUS_SEAM_FADE_PX + 1,
+    background: RULE_FADE_TOP_WATCHBOARD,
+    pointerEvents: 'none',
+    zIndex: PANE_SEAM_Z,
+    transform: 'translateZ(0)',
+    contain: 'paint',
+  };
+}
+
+/**
+ * Same cyan ceiling anchored to the bottom of a collapsing QI block
+ * (`collapse-end` hinge). Wash goes upward into QI and clips with the fold.
+ */
+export function watchboardStatusRuleFadeBottomStyle(): React.CSSProperties {
+  return {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: FILTER_STATUS_SEAM_FADE_PX + 1,
+    background: RULE_FADE_TOP_WATCHBOARD,
+    pointerEvents: 'none',
+    zIndex: PANE_SEAM_Z,
+    transform: 'translateZ(0)',
+    contain: 'paint',
+  };
+}
+
+/**
+ * Grouping right-edge: floating cyan wash to the left of a 1px hard rule.
+ * `topPx` is where the vertical meets the horizontal cyan ceiling (col-header top).
+ */
+export function watchboardStatusSeamFadeStyle(topPx: number): React.CSSProperties {
+  return {
+    position: 'absolute',
+    right: 1,
+    top: topPx,
+    bottom: 0,
+    width: FILTER_STATUS_SEAM_FADE_PX - 1,
+    background: filterStatusSeamFadeGradient('left', WATCHBOARD_RGB),
     pointerEvents: 'none',
     zIndex: PANE_SEAM_Z,
     transform: 'translateZ(0)',

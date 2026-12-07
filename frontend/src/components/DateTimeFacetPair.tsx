@@ -43,6 +43,13 @@ interface Props {
    */
   assignment?: readonly DateTimeFacet[];
   onAssignmentChange?: (next: DateTimeFacet[]) => void;
+  /** When true, lines stay fixed — no TIME/DATE facet cycling on click. */
+  cycleDisabled?: boolean;
+  /**
+   * When set, a slot click calls this first. Return true to consume the click
+   * (no facet cycle) — used to create a band group from the clicked line.
+   */
+  onSlotGesture?: (slotIndex: number) => boolean;
 }
 
 const TIME_STYLE: CSSProperties = {
@@ -72,6 +79,8 @@ export function DateTimeFacetPair({
   lines = 2,
   assignment: controlledAssignment,
   onAssignmentChange,
+  cycleDisabled = false,
+  onSlotGesture,
 }: Props) {
   const slotCount = lines === 1 ? 1 : 2;
   const available = slotCount >= 2 ? DATE_TIME_FACETS_PAIR : DATE_TIME_FACETS;
@@ -84,8 +93,11 @@ export function DateTimeFacetPair({
   const assignment = controlled
     ? clampExclusiveAssignment(available, controlledAssignment)
     : local.assignment;
-  const canCycle = controlled ? available.length > 1 && assignment.length >= 1 : local.canCycle;
+  const canCycle = !cycleDisabled && (
+    controlled ? available.length > 1 && assignment.length >= 1 : local.canCycle
+  );
   const cycle = (slotIndex: number) => {
+    if (onSlotGesture?.(slotIndex)) return;
     if (controlled) {
       onAssignmentChange?.(cycleExclusiveSlot(available, assignment, slotIndex));
     } else {

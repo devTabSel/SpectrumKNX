@@ -2,7 +2,13 @@
 // visualizations), which one is shown, and which list receives "send to
 // target" actions. Pure data helpers — no React, no storage.
 import { DEFAULT_QUICK_FILTER_COLUMN_ENABLED } from './quickFilter';
-import type { SortLevel } from './sortConfig';
+import type { SortKey, SortLevel } from './sortConfig';
+import {
+  DEFAULT_GROUP_EXPAND_MODE,
+  DEFAULT_GROUP_LEAF_LIMIT,
+  isGroupableSortKey,
+  type GroupExpandMode,
+} from './telegramGroupTree';
 
 export type MonitorViewType = 'list' | 'visualizer';
 
@@ -35,6 +41,10 @@ export interface ListColumnConfig {
   columnSeparators: boolean;
   /** Minimal horizontal inset for cell content (default on). */
   contentPadding: boolean;
+  /** Last-seen leaf/mix window size per group node (default 5). */
+  groupLeafLimit: number;
+  /** How expanded group nodes present mix vs subgroups. */
+  groupExpandMode: GroupExpandMode;
 }
 
 /**
@@ -109,6 +119,21 @@ export interface ListViewState {
   quickFilter: QuickFilterViewState;
   /** Optional per-view sort levels; absent → global sort preference. */
   sort?: SortLevel[];
+  /** How many leading groupable sort levels form body group breaks (0 = off). */
+  groupDepth: number;
+  /**
+   * Grouping column. Implicit sort level 1 while `groupDepth` > 0; it is not
+   * written into `sort`. Null → fall back to the first groupable sort level.
+   */
+  groupKey: SortKey | null;
+  /** Pinned group paths (JSON-serializable string arrays); order is sort-derived at render. */
+  groupPins: string[][];
+  /** Palette index per pinned group path id (`serializeGroupPath`). */
+  groupPinColors: Record<string, number>;
+  /** Serialized collapse paths for the residual body tree. */
+  groupCollapsed: string[];
+  /** Serialized collapse paths for the shared-band tree (pins ∪ Focus watch). */
+  bandCollapsed: string[];
   focusFilterGas: string[];
   focusFilterDevices: string[];
   sourceFocusOn: boolean;
@@ -162,6 +187,8 @@ export function defaultColumnConfig(): ListColumnConfig {
     fixColumn: null,
     columnSeparators: true,
     contentPadding: true,
+    groupLeafLimit: DEFAULT_GROUP_LEAF_LIMIT,
+    groupExpandMode: DEFAULT_GROUP_EXPAND_MODE,
   };
 }
 
@@ -175,7 +202,17 @@ function cloneColumnConfig(c: ListColumnConfig): ListColumnConfig {
     fixColumn: c.fixColumn ?? null,
     columnSeparators: c.columnSeparators !== false,
     contentPadding: c.contentPadding !== false,
+    groupLeafLimit: typeof c.groupLeafLimit === 'number' && c.groupLeafLimit > 0
+      ? Math.floor(c.groupLeafLimit)
+      : DEFAULT_GROUP_LEAF_LIMIT,
+    groupExpandMode: sanitizeGroupExpandMode(c.groupExpandMode),
   };
+}
+
+function sanitizeGroupExpandMode(v: unknown): GroupExpandMode {
+  return v === 'mixOnly' || v === 'subgroupsOnly' || v === 'mixAndSubgroups'
+    ? v
+    : DEFAULT_GROUP_EXPAND_MODE;
 }
 
 function cloneJson<T>(v: T): T {
@@ -225,6 +262,12 @@ export function defaultListViewState(
   return {
     columnConfig: cloneColumnConfig({ ...base, ...(columnConfig ?? {}) }),
     quickFilter,
+    groupDepth: 0,
+    groupKey: null,
+    groupPins: [],
+    groupPinColors: {},
+    groupCollapsed: [],
+    bandCollapsed: [],
     focusFilterGas: [],
     focusFilterDevices: [],
     sourceFocusOn: false,
@@ -484,6 +527,10 @@ function sanitizeColumnConfig(v: unknown): ListColumnConfig {
     fixColumn,
     columnSeparators: typeof v.columnSeparators === 'boolean' ? v.columnSeparators : base.columnSeparators,
     contentPadding: typeof v.contentPadding === 'boolean' ? v.contentPadding : base.contentPadding,
+    groupLeafLimit: typeof v.groupLeafLimit === 'number' && Number.isFinite(v.groupLeafLimit) && v.groupLeafLimit > 0
+      ? Math.floor(v.groupLeafLimit)
+      : base.groupLeafLimit,
+    groupExpandMode: sanitizeGroupExpandMode(v.groupExpandMode),
   };
 }
 
@@ -516,9 +563,32 @@ function sanitizeQuickFilter(v: unknown): QuickFilterViewState {
 function sanitizeListState(v: unknown): ListViewState {
   const base = defaultListViewState();
   if (!isRecord(v)) return base;
+  const groupPins = Array.isArray(v.groupPins)
+    ? v.groupPins
+      .filter((p): p is unknown[] => Array.isArray(p))
+      .map(p => p.filter((x): x is string => typeof x === 'string'))
+    : [];
+  const groupPinColors: Record<string, number> = {};
+  if (isRecord(v.groupPinColors)) {
+    for (const [k, idx] of Object.entries(v.groupPinColors)) {
+      if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 0) {
+        groupPinColors[k] = idx;
+      }
+    }
+  }
   const out: ListViewState = {
     columnConfig: sanitizeColumnConfig(v.columnConfig),
     quickFilter: sanitizeQuickFilter(v.quickFilter),
+    groupDepth: typeof v.groupDepth === 'number' && Number.isFinite(v.groupDepth)
+      ? Math.max(0, Math.floor(v.groupDepth))
+      : 0,
+    groupKey: typeof v.groupKey === 'string' && isGroupableSortKey(v.groupKey as SortKey)
+      ? v.groupKey as SortKey
+      : null,
+    groupPins,
+    groupPinColors,
+    groupCollapsed: strArray(v.groupCollapsed),
+    bandCollapsed: strArray(v.bandCollapsed),
     focusFilterGas: strArray(v.focusFilterGas),
     focusFilterDevices: strArray(v.focusFilterDevices),
     sourceFocusOn: typeof v.sourceFocusOn === 'boolean' ? v.sourceFocusOn : false,

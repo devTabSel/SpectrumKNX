@@ -63,6 +63,7 @@ import {
   maxOpenPlotGutter,
   scaleAndLegendFloor,
   gaNameGutter,
+  metricAxisWidth,
 } from '../utils/chartGutter';
 import { hiddenAddressesInChart, seriesHiddenRevision, subscribeSeriesHidden } from '../utils/legendVisibility';
 import { CLICK_SLOP, RIGHT_VALUE_BAND } from '../utils/chartPointer';
@@ -328,6 +329,14 @@ interface VisualizerProps {
    */
   onCatchUp?: (opts?: { goLive?: boolean }) => void;
   /**
+   * App status-pill modifier catch-up: bump to pin the TimeBrush right handle
+   * to the live edge (same motion as FF jump-to-now). Parent already mixed
+   * the pause buffer; `liveCatchUpGoLive` mirrors Alt vs Ctrl.
+   */
+  liveCatchUpRequest?: number;
+  /** Companion to liveCatchUpRequest — resume live-follow on this catch-up bump. */
+  liveCatchUpGoLive?: boolean;
+  /**
    * Pause-backlog rows (newest first). FF only appears when some telegram —
    * published or still paused — is strictly after the right handle.
    */
@@ -459,7 +468,8 @@ export const Visualizer: React.FC<VisualizerProps> = ({
   followSpanMs,
   following = false, onPauseFollow,
   markedKeys, markColorIndices, selectedKeys, lastSelectedKey, contextKeys, contextDimmed,
-  isManualPause = false, onCatchUp, pausedTelegrams = [],
+  isManualPause = false, onCatchUp, liveCatchUpRequest = 0, liveCatchUpGoLive = false,
+  pausedTelegrams = [],
   filterOptions,
   building = null,
   viewDeleteControl,
@@ -718,8 +728,9 @@ export const Visualizer: React.FC<VisualizerProps> = ({
     }
   });
 
-  // Legend-first wheel: GA list under the pointer → page → next chart's list
-  // as the stack moves (mouse stays put).
+  // Wheel over the GA names scrolls that list, then the page. Over the plot,
+  // scale, or placeholder the page scrolls — never the chart lanes. Always
+  // take the event so a native overflow on the plot cannot steal it.
   useEffect(() => {
     if (bare) return;
     const root = chartWrapperRef.current;
@@ -728,8 +739,7 @@ export const Visualizer: React.FC<VisualizerProps> = ({
       // Keep tiny high-res Y deltas (Surface Dial / precision pads); only skip
       // pure horizontal pans and browser zoom.
       if (e.ctrlKey || e.deltaY === 0) return;
-      const result = applyVizWheelChain(root, e);
-      if (result === 'none') return;
+      applyVizWheelChain(root, e);
       e.preventDefault();
       e.stopPropagation();
     };
@@ -1082,11 +1092,14 @@ export const Visualizer: React.FC<VisualizerProps> = ({
     dataMin, domainMax, following, onPauseFollow, zoomRange,
   ]);
 
-  const jumpToNow = useCallback((opts?: { goLive?: boolean }) => {
+  const jumpToNow = useCallback((opts?: { goLive?: boolean; skipCatchUp?: boolean }) => {
     const now = Date.now();
     setLiveNowMs(now);
     // Manual: mix pause buffer + stay paused (Ctrl → also go live). Auto: go live.
-    if (!following) onCatchUp?.(opts?.goLive ? { goLive: true } : undefined);
+    // Parent-driven status-pill catch-up already mixed — skip a second catch-up.
+    if (!opts?.skipCatchUp && !following) {
+      onCatchUp?.(opts?.goLive ? { goLive: true } : undefined);
+    }
 
     const [fromL, fromR] = activeRange;
     const edgeBound = domainMax ?? dataMax;
@@ -1129,6 +1142,15 @@ export const Visualizer: React.FC<VisualizerProps> = ({
     following, onCatchUp, dataMin, dataMax, domainMax, activeRange, leftFollow,
     edgePinned.left, currentZoomRange, animateZoomTo,
   ]);
+
+  // Status-pill modifier catch-up: parent already mixed (and maybe resumed) —
+  // snap TB right to now without a second catch-up.
+  const liveCatchUpHandledRef = useRef(0);
+  useEffect(() => {
+    if (!liveCatchUpRequest || liveCatchUpRequest === liveCatchUpHandledRef.current) return;
+    liveCatchUpHandledRef.current = liveCatchUpRequest;
+    jumpToNow({ goLive: liveCatchUpGoLive, skipCatchUp: true });
+  }, [liveCatchUpRequest, liveCatchUpGoLive, jumpToNow]);
 
   // Double-click on a TimeBrush handle, a right-handle drag released on FF, and
   // a double-click in a chart resume live. Manual pause stays latched unless
@@ -1246,6 +1268,16 @@ export const Visualizer: React.FC<VisualizerProps> = ({
     const needed = gaNameGutter(gutterBuckets);
     return embed || gutterBuckets.length === 0 ? needed : needed + LEFT_EDGE_ICON_SLOT;
   }, [gutterBuckets, embed]);
+  // Legend boxes sit 4px in from the card. The y-scale (and the matching
+  // empty slot on binary / scenes / events) is the rest of the way to the plot.
+  const scalePlaceholderPx = useMemo(() => {
+    let axis = 0;
+    for (const bucket of gutterBuckets) {
+      if (bucket.isBinary || bucket.isEvents || bucket.isScenes) continue;
+      axis = Math.max(axis, metricAxisWidth(bucket.series, bucket.unit));
+    }
+    return Math.max(0, axis - 4);
+  }, [gutterBuckets]);
 
   const legendSearchNarrows = useMemo(() => {
     if (!legendSearch.trim()) return false;
@@ -1668,6 +1700,7 @@ export const Visualizer: React.FC<VisualizerProps> = ({
         onZoomRangeChange={onZoom} onResumeLive={resumeLive} onTimeClick={handleTimeClick}
         onMarkedDotClick={bare ? undefined : handleMarkedDotClick}
         leftGutter={bare ? undefined : leftGutter}
+        scalePlaceholderPx={bare ? undefined : scalePlaceholderPx}
         legendActions={bare ? undefined : legendActions}
         showCurrentValueBand={bare ? frame?.band !== 'chart' : true}
         markedKeys={bare ? undefined : markedKeys}
@@ -1693,6 +1726,7 @@ export const Visualizer: React.FC<VisualizerProps> = ({
         onTimeClick={handleTimeClick}
         onMarkedDotClick={bare ? undefined : handleMarkedDotClick}
         leftGutter={bare ? undefined : leftGutter}
+        scalePlaceholderPx={bare ? undefined : scalePlaceholderPx}
         legendActions={bare ? undefined : legendActions}
         showCurrentValueBand={bare ? frame?.band !== 'chart' : true}
         markedKeys={bare ? undefined : markedKeys}
